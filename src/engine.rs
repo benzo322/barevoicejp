@@ -1,7 +1,7 @@
 //! sherpa-onnx C-API の最小 FFI バインディングと推論エンジン。
 //!
 //! `include/sherpa-onnx/c-api/c-api.h` の構造体レイアウトをそのまま写し、
-//! SenseVoice / ReazonSpeech / Haas-ja (transducer) / Whisper のオフライン認識を扱う。
+//! SenseVoice / ReazonSpeech / Haas-ja (transducer) のオフライン認識を扱う。
 
 use std::ffi::{CStr, CString, c_char};
 use std::fs;
@@ -35,6 +35,7 @@ struct SherpaOnnxOfflineNemoEncDecCtcModelConfig {
     model: *const c_char,
 }
 
+/// Whisper はアプリからは廃止したが、C 構造体のレイアウトを保つため定義だけ残す。
 #[repr(C)]
 struct SherpaOnnxOfflineWhisperModelConfig {
     encoder: *const c_char,
@@ -163,6 +164,7 @@ struct SherpaOnnxOfflineModelConfig {
     transducer: SherpaOnnxOfflineTransducerModelConfig,
     paraformer: SherpaOnnxOfflineParaformerModelConfig,
     nemo_ctc: SherpaOnnxOfflineNemoEncDecCtcModelConfig,
+    /// 未使用。C 構造体のフィールド位置を合わせるためだけに保持する。
     whisper: SherpaOnnxOfflineWhisperModelConfig,
     tdnn: SherpaOnnxOfflineTdnnModelConfig,
     tokens: *const c_char,
@@ -307,7 +309,7 @@ impl Drop for ResultGuard {
 // ---------------------------------------------------------------------------
 // エンジン
 // ---------------------------------------------------------------------------
-/// SenseVoice / ReazonSpeech / Haas-ja / Whisper のオフライン認識エンジン。
+/// SenseVoice / ReazonSpeech / Haas-ja のオフライン認識エンジン。
 pub(crate) struct Engine {
     recognizer: Recognizer,
     sample_rate: i32,
@@ -324,11 +326,10 @@ impl Engine {
             "sensevoice" => Self::sense_voice(config),
             "reazonspeech" => Self::reazonspeech(config),
             "haas-ja-v1.0" => Self::haas(config),
-            "whisper-base" | "whisper-small" | "whisper-turbo" => Self::whisper(config),
+            "parakeet-ja" => Self::parakeet(config),
             other => Err(format!(
                 "不明なモデル種別です: {other} \
-                 (sensevoice / reazonspeech / haas-ja-v1.0 / \
-                 whisper-base / whisper-small / whisper-turbo)"
+                 (sensevoice / reazonspeech / haas-ja-v1.0 / parakeet-ja)"
             )),
         }
     }
@@ -484,26 +485,22 @@ impl Engine {
         })
     }
 
-    fn whisper(config: &Config) -> Result<Self, String> {
-        let dir = config.model_dir_for(&config.model);
-        let (encoder, decoder, tokens) = resolve_whisper_files(&dir)?;
-        crate::info!(
-            "Whisper モデル読み込み: {} ({})",
-            encoder.display(),
-            config.model
-        );
-        let recognizer = create_whisper(config, &encoder, &decoder, &tokens).map_err(|exc| {
+    fn parakeet(config: &Config) -> Result<Self, String> {
+        let dir = config.model_dir_for("parakeet-ja");
+        let (model, tokens) = resolve_nemo_ctc_files(&dir)?;
+        crate::info!("Parakeet JA モデル読み込み: {}", model.display());
+        let recognizer = create_nemo_ctc(config, &model, &tokens).map_err(|exc| {
             format!(
-                "Whisper モデルの初期化に失敗しました: {}\n\
-                     \x20 provider={} / num_threads={}\n\
-                     \x20 詳細: {exc}",
+                "Parakeet JA モデルの初期化に失敗しました: {}\n\
+                 \x20 provider={} / num_threads={}\n\
+                 \x20 詳細: {exc}",
                 dir.display(),
                 config.provider,
                 config.num_threads
             )
         })?;
         crate::info!(
-            "モデル準備完了 (Whisper / language=ja, task=transcribe, threads={}, provider={})",
+            "モデル準備完了 (Parakeet JA / threads={}, provider={})",
             config.num_threads,
             config.provider
         );
@@ -533,6 +530,79 @@ impl Engine {
 // ---------------------------------------------------------------------------
 // モデル解決
 // ---------------------------------------------------------------------------
+/// Parakeet (NeMo CTC) の model と tokens を探す。
+///
+/// 公式パッケージは `model.int8.onnx` と `tokens.txt` の 2 ファイル。
+/// `--model-dir` に ONNX ファイル自体を渡した場合も受け付ける。
+fn resolve_nemo_ctc_files(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let base = if dir.is_file() {
+        dir.parent().unwrap_or(Path::new(".")).to_path_buf()
+    } else {
+        dir.to_path_buf()
+    };
+    if !base.is_dir() {
+        return Err(format!(
+            "Parakeet モデルディレクトリが見つかりません: {}\n\
+             次のいずれかで用意してください:\n{MODEL_DOWNLOAD_HINT}\
+             または --model-dir /path/to/model-dir を指定してください。",
+            base.display()
+        ));
+    }
+
+    let model = if dir.is_file() && dir.extension().is_some_and(|ext| ext == "onnx") {
+        Some(dir.to_path_buf())
+    } else {
+        ["model.int8.onnx", "model.onnx"]
+            .iter()
+            .map(|name| base.join(name))
+            .find(|path| path.is_file())
+    };
+    let tokens = find_tokens_file(&base);
+
+    let mut missing: Vec<&str> = Vec::with_capacity(2);
+    if model.is_none() {
+        missing.push("model (model.int8.onnx / model.onnx)");
+    }
+    if tokens.is_none() {
+        missing.push("tokens (tokens.txt)");
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "Parakeet モデルが見つかりません: {}\n\
+             不足ファイル: {}\n\
+             次のいずれかで用意してください:\n{MODEL_DOWNLOAD_HINT}\
+             または --model-dir /path/to/model-dir を指定してください。",
+            base.display(),
+            missing.join(", ")
+        ));
+    }
+
+    Ok((
+        model.expect("model の存在を確認済み"),
+        tokens.expect("tokens の存在を確認済み"),
+    ))
+}
+
+/// `tokens.txt` を優先し、無ければ名前に `tokens` を含む `.txt` を探す。
+fn find_tokens_file(dir: &Path) -> Option<PathBuf> {
+    let preferred = dir.join("tokens.txt");
+    if preferred.is_file() {
+        return Some(preferred);
+    }
+    let mut candidates: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.ends_with(".txt") && name.contains("tokens")
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
 /// SenseVoice の `.onnx` と `tokens.txt` を探す。
 fn resolve_sensevoice_files(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     let dir = dir.to_path_buf();
@@ -669,115 +739,6 @@ fn resolve_haas_files(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf)
     ))
 }
 
-/// Whisper の encoder / decoder / tokens を探す。
-///
-/// ファイル名は `*encoder*.onnx` / `*decoder*.onnx` を対象にし、
-/// int8 版があれば優先する。tokens は `tokens.txt` を優先し、
-/// `base-tokens.txt` のような接頭辞付きも受け付ける。
-fn resolve_whisper_files(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> {
-    let base = if dir.is_file() {
-        dir.parent().unwrap_or(Path::new(".")).to_path_buf()
-    } else {
-        dir.to_path_buf()
-    };
-    if !base.is_dir() {
-        return Err(format!(
-            "Whisper モデルディレクトリが見つかりません: {}\n\
-             次のいずれかで用意してください:\n{MODEL_DOWNLOAD_HINT}\
-             または --model-dir /path/to/model-dir を指定してください。",
-            base.display()
-        ));
-    }
-
-    let encoder = find_whisper_model_file(&base, "encoder");
-    let decoder = find_whisper_model_file(&base, "decoder");
-    let tokens = find_whisper_tokens(&base);
-
-    let mut missing: Vec<&str> = Vec::with_capacity(3);
-    if encoder.is_none() {
-        missing.push("encoder (*encoder*.onnx)");
-    }
-    if decoder.is_none() {
-        missing.push("decoder (*decoder*.onnx)");
-    }
-    if tokens.is_none() {
-        missing.push("tokens (tokens.txt / *tokens.txt)");
-    }
-    if !missing.is_empty() {
-        return Err(format!(
-            "Whisper モデルが見つかりません: {}\n\
-             不足ファイル: {}\n\
-             次のいずれかで用意してください:\n{MODEL_DOWNLOAD_HINT}\
-             または --model-dir /path/to/model-dir を指定してください。",
-            base.display(),
-            missing.join(", ")
-        ));
-    }
-
-    Ok((
-        encoder.expect("encoder の存在を確認済み"),
-        decoder.expect("decoder の存在を確認済み"),
-        tokens.expect("tokens の存在を確認済み"),
-    ))
-}
-
-/// 指定キーワードを含む `.onnx` を、int8 → fp16 → 通常の順で選ぶ。
-fn find_whisper_model_file(dir: &Path, keyword: &str) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = fs::read_dir(dir)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .filter(|path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            name.ends_with(".onnx") && name.contains(keyword)
-        })
-        .collect();
-
-    candidates.sort_by(|left, right| {
-        let left_name = left.file_name().unwrap_or_default().to_string_lossy();
-        let right_name = right.file_name().unwrap_or_default().to_string_lossy();
-        whisper_file_rank(&left_name)
-            .cmp(&whisper_file_rank(&right_name))
-            .then_with(|| left_name.cmp(&right_name))
-    });
-    candidates.into_iter().next()
-}
-
-/// 量子化ファイルの優先順位。小さいほど優先。
-fn whisper_file_rank(name: &str) -> u8 {
-    if name.contains(".int8.") {
-        0
-    } else if name.contains(".fp16.") {
-        1
-    } else {
-        2
-    }
-}
-
-/// `tokens.txt` を最優先し、次に `*tokens.txt` を選ぶ。
-fn find_whisper_tokens(dir: &Path) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = fs::read_dir(dir)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .filter(|path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            name.ends_with(".txt") && name.contains("tokens")
-        })
-        .collect();
-
-    candidates.sort_by(|left, right| {
-        let left_name = left.file_name().unwrap_or_default().to_string_lossy();
-        let right_name = right.file_name().unwrap_or_default().to_string_lossy();
-        (left_name != "tokens.txt")
-            .cmp(&(right_name != "tokens.txt"))
-            .then_with(|| left_name.cmp(&right_name))
-    });
-    candidates.into_iter().next()
-}
-
 /// モデル未配置時の案内。外部 URL は示さず、配布元の設定を促す。
 const MODEL_DOWNLOAD_HINT: &str = "\
   設定画面の「モデル」タブからダウンロードしてください。\n\
@@ -875,32 +836,20 @@ fn create_transducer(
     Recognizer::from_raw(recognizer.cast())
 }
 
-/// Whisper 用の C 設定を組み立てて認識器を作る。
-fn create_whisper(
-    config: &Config,
-    encoder: &Path,
-    decoder: &Path,
-    tokens: &Path,
-) -> Result<Recognizer, String> {
-    let encoder = path_string(encoder)?;
-    let decoder = path_string(decoder)?;
+/// NeMo CTC (Parakeet) 用の C 設定を組み立てて認識器を作る。
+fn create_nemo_ctc(config: &Config, model: &Path, tokens: &Path) -> Result<Recognizer, String> {
+    let model = path_string(model)?;
     let tokens = path_string(tokens)?;
     let provider = text_string(&config.provider)?;
-    let language = text_string("ja")?;
-    let task = text_string("transcribe")?;
+    let decoding = text_string("greedy_search")?;
 
     let mut cfg = empty_config(config);
-    cfg.model_config.whisper = SherpaOnnxOfflineWhisperModelConfig {
-        encoder: encoder.as_ptr(),
-        decoder: decoder.as_ptr(),
-        language: language.as_ptr(),
-        task: task.as_ptr(),
-        tail_paddings: 0,
-        enable_token_timestamps: 0,
-        enable_segment_timestamps: 0,
+    cfg.model_config.nemo_ctc = SherpaOnnxOfflineNemoEncDecCtcModelConfig {
+        model: model.as_ptr(),
     };
     cfg.model_config.tokens = tokens.as_ptr();
     cfg.model_config.provider = provider.as_ptr();
+    cfg.decoding_method = decoding.as_ptr();
 
     // SAFETY: cfg のポインタはすべて生存中の CString を指している。
     let recognizer =
@@ -911,6 +860,7 @@ fn create_whisper(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn struct_sizes_match_c_api_header() {
@@ -994,6 +944,50 @@ mod tests {
     }
 
     #[test]
+    fn resolves_parakeet_files_prefers_int8() {
+        let dir = std::env::temp_dir().join(format!(
+            "BAREVoiceJP-parakeet-resolve-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("一時ディレクトリ作成");
+        fs::write(dir.join("model.onnx"), b"").expect("fp32 モデル");
+        fs::write(dir.join("model.int8.onnx"), b"").expect("int8 モデル");
+        fs::write(dir.join("tokens.txt"), b"").expect("tokens");
+
+        let (model, tokens) = resolve_nemo_ctc_files(&dir).expect("Parakeet ファイル解決");
+        assert!(model.ends_with("model.int8.onnx"));
+        assert!(tokens.ends_with("tokens.txt"));
+
+        fs::remove_file(dir.join("model.int8.onnx")).expect("int8 を削除");
+        let (model, _) = resolve_nemo_ctc_files(&dir).expect("fp32 へフォールバック");
+        assert!(model.ends_with("model.onnx"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "実モデルと sherpa-onnx DLL が必要"]
+    fn transcribes_parakeet_ja_wav() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let model_dir = root.join("models/sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8");
+        let config = Config {
+            model: "parakeet-ja".to_string(),
+            parakeet_model_dir: model_dir.clone(),
+            ..Config::default()
+        };
+        let engine = Engine::build(&config).expect("エンジン初期化");
+        let wav = std::fs::read(
+            root.join("models/sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01/test_wavs/1.wav"),
+        )
+        .expect("1.wav を読めません");
+        let samples = parse_wav(&wav);
+        let text = engine.transcribe(&samples);
+        eprintln!("text={text:?}");
+        assert!(text.contains("気象庁"), "text={text:?}");
+    }
+
+    #[test]
     fn resolves_haas_files_prefers_quantized_encoder() {
         let dir =
             std::env::temp_dir().join(format!("BAREVoiceJP-haas-resolve-{}", std::process::id()));
@@ -1026,48 +1020,6 @@ mod tests {
         assert!(encoder.ends_with("encoder.onnx"));
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn resolves_whisper_files_prefers_int8_and_prefixed_tokens() {
-        let dir = std::env::temp_dir().join(format!(
-            "BAREVoiceJP-whisper-resolve-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("一時ディレクトリ作成");
-        for name in [
-            "base-encoder.onnx",
-            "base-encoder.int8.onnx",
-            "base-decoder.onnx",
-            "base-decoder.int8.onnx",
-            "base-tokens.txt",
-        ] {
-            fs::write(dir.join(name), b"").expect("ダミーファイル作成");
-        }
-
-        let (encoder, decoder, tokens) = resolve_whisper_files(&dir).expect("Whisper ファイル解決");
-        assert!(encoder.ends_with("base-encoder.int8.onnx"));
-        assert!(decoder.ends_with("base-decoder.int8.onnx"));
-        assert!(tokens.ends_with("base-tokens.txt"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    #[ignore = "実モデルと sherpa-onnx DLL が必要"]
-    fn transcribes_whisper_base_wav() {
-        let config = Config {
-            model: "whisper-base".to_string(),
-            ..Config::default()
-        };
-        let engine = Engine::build(&config).expect("エンジン初期化");
-        let wav = std::fs::read(config.sensevoice_model_dir.join("test_wavs/ja.wav"))
-            .expect("ja.wav を読めません");
-        let samples = parse_wav(&wav);
-        let text = engine.transcribe(&samples);
-        eprintln!("text={text:?}");
-        assert!(!text.trim().is_empty());
     }
 
     fn parse_wav(bytes: &[u8]) -> Vec<f32> {

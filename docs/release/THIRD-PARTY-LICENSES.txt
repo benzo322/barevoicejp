@@ -79,7 +79,7 @@ BAREVoiceJP 第三者ライセンス表記
     設定画面からダウンロードします。モデルごとにライセンスが異なるため、
     ダウンロード元の表記を確認してください。
 
-      SenseVoice / ReazonSpeech / Whisper:
+      SenseVoice / ReazonSpeech / Parakeet JA:
         https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models
 
       Haas-ja-v1.0 (int8 量子化版):

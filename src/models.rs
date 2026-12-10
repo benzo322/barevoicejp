@@ -120,28 +120,16 @@ const SENSEVOICE_ARCHIVE: RemoteFile = RemoteFile {
     sha256: "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e",
 };
 
+const PARAKEET_JA_ARCHIVE: RemoteFile = RemoteFile {
+    name: "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8.tar.bz2",
+    size: 489_389_564,
+    sha256: "4b0a800ef29f4f4c8667339bf6f60d5bfdc2852ddc9dc5741aea65b6f8d1306b",
+};
+
 const REAZONSPEECH_ARCHIVE: RemoteFile = RemoteFile {
     name: "sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01.tar.bz2",
     size: 713_097_333,
     sha256: "e0981d0d5d7b446d41010831b59091ebf57d2aa7b79980f67ca37af460b5842d",
-};
-
-const WHISPER_BASE_ARCHIVE: RemoteFile = RemoteFile {
-    name: "sherpa-onnx-whisper-base.tar.bz2",
-    size: 207_557_382,
-    sha256: "911b2083efd7c0dca2ac3b358b75222660dc09fb716d64fbfc417ba6c99ff3de",
-};
-
-const WHISPER_SMALL_ARCHIVE: RemoteFile = RemoteFile {
-    name: "sherpa-onnx-whisper-small.tar.bz2",
-    size: 639_387_718,
-    sha256: "486a46afbb7ba798507190ffe02fea2dd726049af212e774537efac6afb210a6",
-};
-
-const WHISPER_TURBO_ARCHIVE: RemoteFile = RemoteFile {
-    name: "sherpa-onnx-whisper-turbo.tar.bz2",
-    size: 563_790_207,
-    sha256: "b11acbbcd660b44a8e0df33724feb5aaa709cf65668f2823d59f656312544f22",
 };
 
 /// 設定画面に表示するモデル。
@@ -192,7 +180,7 @@ impl Package {
 }
 
 /// 表示順に並べたモデル定義。
-pub(crate) const SPECS: [ModelSpec; 6] = [
+pub(crate) const SPECS: [ModelSpec; 4] = [
     ModelSpec {
         id: "sensevoice",
         name: "SenseVoice",
@@ -227,32 +215,12 @@ pub(crate) const SPECS: [ModelSpec; 6] = [
         recommended: false,
     },
     ModelSpec {
-        id: "whisper-base",
-        name: "Whisper Base",
-        subtitle: "軽量で起動が速い。短いメモやチャット向け。",
-        package: Package::Archive(WHISPER_BASE_ARCHIVE),
-        size_label: "約 198 MB",
-        speed: 5,
-        accuracy: 3,
-        recommended: false,
-    },
-    ModelSpec {
-        id: "whisper-small",
-        name: "Whisper Small",
-        subtitle: "速度と精度のバランス型。幅広い音声に対応。",
-        package: Package::Archive(WHISPER_SMALL_ARCHIVE),
-        size_label: "約 610 MB",
+        id: "parakeet-ja",
+        name: "Parakeet JA",
+        subtitle: "NeMo Parakeet。日本語特化の高精度モデル。推論は重く、ライブプレビュー対象外。",
+        package: Package::Archive(PARAKEET_JA_ARCHIVE),
+        size_label: "約 470 MB",
         speed: 3,
-        accuracy: 4,
-        recommended: false,
-    },
-    ModelSpec {
-        id: "whisper-turbo",
-        name: "Whisper Turbo",
-        subtitle: "高い認識精度。マシンパワーに余裕がある場合に。",
-        package: Package::Archive(WHISPER_TURBO_ARCHIVE),
-        size_label: "約 538 MB",
-        speed: 2,
         accuracy: 5,
         recommended: false,
     },

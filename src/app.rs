@@ -5,7 +5,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -15,11 +15,13 @@ use crate::config::{self, Config};
 use crate::engine::Engine;
 use crate::history::{self, History, HistoryEntry};
 use crate::models;
+use crate::preview::{LocalAgreement, PreviewSnapshot};
 use crate::state::{
     AppState, HybridRelease, HybridState, PressOutcome, ReleaseOutcome, StateMachine, VisualState,
 };
 use crate::stats::{self, Stats};
 use crate::text::{self, TextFormatter, WordEntry};
+use crate::vad::Vad;
 use crate::win;
 use crate::{debug, error, info, sound, warn};
 
@@ -51,6 +53,10 @@ struct PendingTap {
 enum Job {
     /// 推論と貼り付けを行う。
     Utterance(Utterance),
+    /// ライブプレビューを開始する。`start_sample` は録音開始位置。
+    PreviewStart { start_sample: u64 },
+    /// ライブプレビューを破棄する (Esc・短すぎる押下など)。
+    PreviewStop,
     /// 設定変更を反映してエンジンを再初期化する。
     Reconfigure,
     /// 辞書ファイルの更新を確認する。
@@ -109,6 +115,8 @@ pub(crate) struct Shared {
     stats: Mutex<Stats>,
     /// 直近の認識テキスト (新しい順)。
     history: Mutex<History>,
+    /// 発話中のプレビュー (確定・仮)。オーバーレイが読む。
+    preview: Arc<Mutex<PreviewSnapshot>>,
     /// セルフアップデートの確認・ダウンロード状態。
     update: Mutex<crate::update::UpdateState>,
     /// 更新確認/適用スレッドの二重起動防止。
@@ -173,6 +181,7 @@ impl Shared {
             pending_tap: Mutex::new(None),
             stats: Mutex::new(Stats::load(Path::new(stats::STATS_PATH))),
             history: Mutex::new(History::load(Path::new(history::HISTORY_PATH))),
+            preview: Arc::new(Mutex::new(PreviewSnapshot::default())),
             update: Mutex::new(crate::update::UpdateState::default()),
             update_busy: AtomicBool::new(false),
         })
@@ -255,6 +264,26 @@ impl Shared {
     /// オーバーレイが参照する表示状態。
     pub(crate) fn visual_state(&self) -> &Arc<AtomicU8> {
         &self.visual
+    }
+
+    /// 発話中のプレビュー (確定・仮)。オーバーレイが 16ms ごとに読む。
+    pub(crate) fn preview_snapshot(&self) -> PreviewSnapshot {
+        lock(&self.preview).clone()
+    }
+
+    /// オーバーレイへ渡すプレビュー共有ハンドル。
+    pub(crate) fn preview_state(&self) -> Arc<Mutex<PreviewSnapshot>> {
+        Arc::clone(&self.preview)
+    }
+
+    /// プレビューを更新する (ワーカーのみ)。
+    fn set_preview(&self, snapshot: PreviewSnapshot) {
+        *lock(&self.preview) = snapshot;
+    }
+
+    /// プレビューを空にする (録音終了・破棄時)。
+    fn clear_preview(&self) {
+        self.set_preview(PreviewSnapshot::default());
     }
 
     /// 設定画面へ渡す単語辞書 (正式表記, 読み)。
@@ -400,6 +429,7 @@ impl Shared {
                 if started {
                     info!("● 録音開始");
                     self.set_visual(VisualState::Recording);
+                    self.request_preview_start(start_sample);
                     if config.sound_start {
                         sound::play(config.sound_theme, sound::Cue::Start, config.sound_volume);
                     }
@@ -492,6 +522,7 @@ impl Shared {
         match outcome {
             ReleaseOutcome::Ignored => {}
             ReleaseOutcome::Cancelled(duration) => {
+                self.request_preview_stop();
                 self.set_visual(VisualState::Idle);
                 info!(
                     "× 破棄: Esc によるキャンセル ({:.2} 秒)",
@@ -499,6 +530,7 @@ impl Shared {
                 );
             }
             ReleaseOutcome::TooShort(duration) => {
+                self.request_preview_stop();
                 self.set_visual(VisualState::Idle);
                 info!(
                     "× 破棄: 録音が短すぎます ({:.0} ms < {} ms)",
@@ -546,6 +578,7 @@ impl Shared {
         if pending.is_some() {
             lock(&self.hybrid).cancel_pending();
             if lock(&self.state).discard_recording() {
+                self.request_preview_stop();
                 self.set_visual(VisualState::Idle);
                 info!("× 破棄: 2回押し待ちを Esc でキャンセル");
             }
@@ -553,6 +586,7 @@ impl Shared {
         }
 
         if lock(&self.state).cancel() {
+            self.request_preview_stop();
             self.set_visual(VisualState::Idle);
             info!("× キャンセル (Esc)");
         }
@@ -602,6 +636,25 @@ impl Shared {
                 "ホットリロード: hotwords.txt を検出しましたが、\
                  現行エンジンは未対応のため反映しません ({count}単語)"
             );
+        }
+    }
+
+    /// ライブプレビューを開始するようワーカーへ通知する。
+    fn request_preview_start(&self, start_sample: u64) {
+        // 設定が OFF のときにジョブを積まない。録音中に ON へ変えても
+        // 次の発話から有効になる (プレビューは発話単位)。
+        if !self.snapshot().live_preview {
+            return;
+        }
+        if self.tx.send(Job::PreviewStart { start_sample }).is_err() {
+            debug!("ライブプレビューを開始できません (ワーカー停止)");
+        }
+    }
+
+    /// ライブプレビューを破棄するようワーカーへ通知する。
+    fn request_preview_stop(&self) {
+        if self.tx.send(Job::PreviewStop).is_err() {
+            debug!("ライブプレビューを停止できません (ワーカー停止)");
         }
     }
 
@@ -815,33 +868,370 @@ impl App {
 }
 
 /// 推論・貼り付けを直列化するワーカーループ。
+///
+/// ライブプレビュー中は `recv_timeout` で次の再推論時刻まで待ち、タイムアウト
+/// したときだけ未確定区間を推論する。キー離しの `Utterance` は待ちを即座に
+/// 中断するため、待機中のプレビュー推論が最終推論を遅らせることはない。
+/// (実行中の ONNX 推論だけは中断できない。区間長を 10 秒に制限して、
+/// その待ち時間を抑える。)
 fn worker_loop(shared: Arc<Shared>, mut engine: Option<Engine>, rx: Receiver<Job>) {
-    while let Ok(job) = rx.recv() {
+    let mut preview: Option<PreviewSession> = None;
+    loop {
+        let job = match preview.as_ref() {
+            Some(session) => {
+                let wait = session.next_tick.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(job) => Some(job),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match rx.recv() {
+                Ok(job) => Some(job),
+                Err(_) => break,
+            },
+        };
+
         match job {
-            Job::Shutdown => break,
-            Job::Reconfigure => {
+            Some(Job::Shutdown) => break,
+            Some(Job::Reconfigure) => {
+                if preview.take().is_some() {
+                    debug!("ライブプレビューを中断してエンジンを再初期化します");
+                }
+                shared.clear_preview();
                 shared.engine_building.store(true, Ordering::SeqCst);
                 let config = shared.snapshot();
                 engine = shared.set_engine_result(Engine::build(&config));
             }
-            Job::CheckDictionaries => shared.reload_if_changed(),
-            Job::Utterance(item) => match engine.as_ref() {
-                Some(engine) => process(engine, &shared, &item),
-                None => {
-                    warn!(
-                        "モデルが未準備のため推論できません。設定画面からダウンロードしてください。"
+            Some(Job::PreviewStart { start_sample }) => {
+                shared.clear_preview();
+                preview = start_preview(&shared, engine.as_ref(), start_sample);
+            }
+            Some(Job::PreviewStop) => {
+                shared.clear_preview();
+                if let Some(session) = preview.take() {
+                    debug!(
+                        "ライブプレビューを終了 (プレビュー推論 {} 回)",
+                        session.decodes
                     );
-                    lock(&shared.state).abort();
-                    shared.settle_visual();
                 }
-            },
+            }
+            Some(Job::CheckDictionaries) => shared.reload_if_changed(),
+            Some(Job::Utterance(item)) => {
+                shared.clear_preview();
+                if let Some(session) = preview.take() {
+                    info!(
+                        "ライブプレビュー: キー離しで中断 (プレビュー推論 {} 回) → 最終推論へ",
+                        session.decodes
+                    );
+                }
+                match engine.as_ref() {
+                    Some(engine) => process(engine, &shared, &item),
+                    None => {
+                        warn!(
+                            "モデルが未準備のため推論できません。設定画面からダウンロードしてください。"
+                        );
+                        lock(&shared.state).abort();
+                        shared.settle_visual();
+                    }
+                }
+            }
+            None => {
+                let keep = match (preview.as_mut(), engine.as_ref()) {
+                    (Some(session), Some(engine)) => preview_tick(session, engine, &shared),
+                    _ => false,
+                };
+                if !keep {
+                    shared.clear_preview();
+                    preview = None;
+                }
+            }
         }
     }
+}
+
+/// ライブプレビューの 1 セッション。
+struct PreviewSession {
+    vad: Vad,
+    /// VAD に最初に渡したサンプルのリングバッファ上の絶対位置。
+    base_sample: u64,
+    /// VAD へ渡し終えた位置。
+    fed_sample: u64,
+    /// 未確定区間の先頭 (絶対位置)。
+    segment_start: u64,
+    /// 次に再推論する時刻。
+    next_tick: Instant,
+    /// 最後に部分推論した終端位置。新しい音声が無いティックを飛ばす。
+    last_decode_end: u64,
+    agreement: LocalAgreement,
+    /// VAD で確定したフレーズの連結。
+    finalized: String,
+    /// 最後にログへ出した内容。変化したときだけ出力する。
+    last: Option<PreviewSnapshot>,
+    /// プレビュー推論の回数。
+    decodes: u32,
+}
+
+impl PreviewSession {
+    fn new(vad: Vad, start_sample: u64) -> Self {
+        Self {
+            vad,
+            base_sample: start_sample,
+            fed_sample: start_sample,
+            segment_start: start_sample,
+            next_tick: Instant::now(),
+            last_decode_end: start_sample,
+            agreement: LocalAgreement::default(),
+            finalized: String::new(),
+            last: None,
+            decodes: 0,
+        }
+    }
+}
+
+/// ライブプレビューを開始する。対象外モデル・無効設定なら `None`。
+fn start_preview(
+    shared: &Shared,
+    engine: Option<&Engine>,
+    start_sample: u64,
+) -> Option<PreviewSession> {
+    let config = shared.snapshot();
+    if !config.live_preview {
+        return None;
+    }
+    if !config::supports_live_preview(&config.model) {
+        debug!(
+            "ライブプレビューは {} では使用しません (SenseVoice / ReazonSpeech のみ)",
+            config.model
+        );
+        return None;
+    }
+    if engine.is_none() {
+        debug!("ライブプレビューを開始できません (推論エンジン未準備)");
+        return None;
+    }
+    match Vad::create(&config) {
+        Ok(vad) => {
+            info!(
+                "ライブプレビュー開始 ({} Hz, 無音 {} ms で区間確定)",
+                config.sample_rate,
+                (crate::vad::MIN_SILENCE_SECONDS as f64 * config::MS_PER_SECOND_F64) as u32
+            );
+            Some(PreviewSession::new(vad, start_sample))
+        }
+        Err(exc) => {
+            warn!("ライブプレビューを開始できません: {exc}");
+            None
+        }
+    }
+}
+
+/// 1 ティック分のプレビュー更新。継続するなら `true`。
+fn preview_tick(session: &mut PreviewSession, engine: &Engine, shared: &Shared) -> bool {
+    let tick_started = Instant::now();
+    let config = shared.snapshot();
+    if !config.live_preview || !config::supports_live_preview(&config.model) {
+        debug!("ライブプレビューを停止 (設定またはモデルが変更されました)");
+        return false;
+    }
+
+    let position = lock(&shared.ring).position();
+    if position < session.fed_sample {
+        warn!("リングバッファがリセットされたためライブプレビューを停止します");
+        return false;
+    }
+
+    feed_vad(session, &shared.ring, position);
+
+    // 無音が来ないまま区間が長引いた場合の安全弁。推論時間を有界にする。
+    let max_samples = (config.sample_rate as f32 * config::PREVIEW_MAX_SECONDS) as u64;
+    if session.vad.detected() && position.saturating_sub(session.segment_start) > max_samples {
+        debug!(
+            "ライブプレビュー: 区間が {:.0} 秒を超えたため強制確定",
+            config::PREVIEW_MAX_SECONDS
+        );
+        session.vad.flush();
+    }
+
+    finalize_segments(session, engine, shared, &config, &shared.ring);
+
+    // 未確定区間の先頭から、今届いているところまでを再推論する。
+    // 新しい音声が届いていないティックは同じ結果になるので飛ばす。
+    if session.vad.detected()
+        && position > session.segment_start
+        && position > session.last_decode_end
+    {
+        let audio = {
+            let ring = lock(&shared.ring);
+            ring.read(session.segment_start, position)
+        };
+        // 短すぎる断片はノイズや無音なので推論しない (約 200ms)。
+        let min_samples = (config.sample_rate / 5) as usize;
+        if audio.len() >= min_samples {
+            let started = Instant::now();
+            let raw = engine.transcribe(&audio);
+            let infer_ms = started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
+            session.decodes += 1;
+            let hypothesis = format_preview(shared, &raw);
+            let partial = session.agreement.update(&hypothesis);
+            publish_preview(session, shared, &config, partial, infer_ms);
+            session.last_decode_end = position;
+        }
+    }
+
+    // 推論時間を含めて約 190ms 周期になるよう、ティック開始時刻を基準にする。
+    // 推論が間隔を超えた場合も次回は即座に走り、常に最新音声へ追従する。
+    session.next_tick = tick_started + Duration::from_millis(config::PREVIEW_INTERVAL_MS);
+    true
+}
+
+/// リングバッファの未処理分を VAD へ渡す。
+fn feed_vad(session: &mut PreviewSession, ring: &Arc<Mutex<RingBuffer>>, position: u64) {
+    // VAD は任意長を受け付けるが、コールバックを細かく刻みすぎない程度に分ける。
+    const FEED_SAMPLES: u64 = 3_200; // 16kHz で 200ms
+    while session.fed_sample < position {
+        let end = (session.fed_sample + FEED_SAMPLES).min(position);
+        let chunk = {
+            let ring = lock(ring);
+            ring.read(session.fed_sample, end)
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        session.vad.accept(&chunk);
+        session.fed_sample = end;
+    }
+}
+
+/// VAD が確定した区間を取り出し、認識して確定テキストへ連結する。
+fn finalize_segments(
+    session: &mut PreviewSession,
+    engine: &Engine,
+    shared: &Shared,
+    config: &Config,
+    ring: &Arc<Mutex<RingBuffer>>,
+) {
+    while let Some(segment) = session.vad.next_segment() {
+        let samples = segment.samples();
+        if samples.is_empty() {
+            continue;
+        }
+        // VAD の区間末尾は実際の発話終端より少し前 (無音を待つ分) になる。
+        // 推論には区間末尾から VAD の無音確定時間ぶんだけ末尾を足す。
+        // この範囲は必ず無音なので、次のフレーズの頭を混ぜずに済む。
+        // 複数区間が溜まっているときは、最後の 1 つだけ無音パディングを付ける。
+        let segment_end = session.base_sample + segment.start() + samples.len() as u64;
+        let has_more = !session.vad.empty();
+        let silence_pad =
+            (config.sample_rate as f64 * crate::vad::MIN_SILENCE_SECONDS as f64) as u64;
+        let end = if has_more {
+            segment_end
+        } else {
+            (segment_end + silence_pad).min(session.fed_sample)
+        };
+        let start = session.segment_start;
+        let window = if end > start {
+            let ring = lock(ring);
+            ring.read(start, end)
+        } else {
+            Vec::new()
+        };
+        let audio: &[f32] = if window.is_empty() { samples } else { &window };
+        let seconds = audio.len() as f64 / config.sample_rate as f64;
+        let started = Instant::now();
+        let raw = engine.transcribe(audio);
+        let infer_ms = started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
+        session.decodes += 1;
+        let text = format_preview(shared, &raw);
+        let chars = text.chars().count();
+        if !text.is_empty() {
+            session.finalized.push_str(&text);
+        }
+        // 推論した範囲の末尾までを確定済みとして次の部分推論の先頭を進める。
+        session.segment_start = session.segment_start.max(end);
+        session.last_decode_end = session.last_decode_end.min(session.segment_start);
+        session.agreement.reset();
+        // 区間確定直後は、表示も確定テキストだけに揃える。
+        let snapshot = PreviewSnapshot {
+            committed: session.finalized.clone(),
+            tentative: String::new(),
+        };
+        if snapshot.is_empty() {
+            shared.clear_preview();
+            session.last = None;
+        } else {
+            shared.set_preview(snapshot.clone());
+            session.last = Some(snapshot);
+        }
+
+        if config.preview_log_text {
+            debug!(
+                "プレビュー: フレーズ確定 {chars} 文字 (区間 {seconds:.2}s, 推論 {infer_ms:.0} ms) 「{text}」"
+            );
+        } else {
+            debug!(
+                "プレビュー: フレーズ確定 {chars} 文字 (区間 {seconds:.2}s, 推論 {infer_ms:.0} ms)"
+            );
+        }
+    }
+}
+
+/// 確定済み + 今回の LocalAgreement をまとめ、変化があればログへ出す。
+fn publish_preview(
+    session: &mut PreviewSession,
+    shared: &Shared,
+    config: &Config,
+    partial: PreviewSnapshot,
+    infer_ms: f64,
+) {
+    let mut committed = String::with_capacity(session.finalized.len() + partial.committed.len());
+    committed.push_str(&session.finalized);
+    committed.push_str(&partial.committed);
+    let snapshot = PreviewSnapshot {
+        committed,
+        tentative: partial.tentative,
+    };
+
+    if snapshot.is_empty() {
+        shared.clear_preview();
+        session.last = None;
+        return;
+    }
+    if session.last.as_ref() == Some(&snapshot) {
+        return;
+    }
+    shared.set_preview(snapshot);
+    let snapshot = shared.preview_snapshot();
+    let committed_chars = snapshot.committed.chars().count();
+    let tentative_chars = snapshot.tentative.chars().count();
+    if config.preview_log_text {
+        debug!(
+            "プレビュー: 確定[{committed_chars}] 「{}」 / 仮[{tentative_chars}] 「{}」 (推論 {infer_ms:.0} ms)",
+            snapshot.committed, snapshot.tentative
+        );
+    } else {
+        debug!(
+            "プレビュー: 確定 {committed_chars} 文字 / 仮 {tentative_chars} 文字 (推論 {infer_ms:.0} ms)"
+        );
+    }
+    session.last = Some(snapshot);
+}
+
+/// プレビュー用に既存の整形パイプラインを通す。
+fn format_preview(shared: &Shared, raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    lock(&shared.formatter).format(raw).trim().to_string()
 }
 
 /// 1 発話を推論し、整形してアクティブウィンドウへ貼り付ける。
 fn process(engine: &Engine, shared: &Shared, item: &Utterance) {
     let config = shared.snapshot();
+    debug!(
+        "最終推論を開始 (キーを離してから {:.0} ms)",
+        item.released_at.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64
+    );
     // デバイスバッファの遅れを考慮し、tail 分が届くまで少し待つ。
     let deadline = Instant::now() + Duration::from_millis(config::WORKER_WAIT_TIMEOUT_MS);
     loop {
@@ -993,4 +1383,105 @@ fn paste(config: &Config, text: &str, released_at: Instant, target: usize) -> bo
         }
     }
     paste_ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 実モデルと VAD で、部分推論 → フレーズ確定まで進むこと。
+    ///
+    /// `target/<profile>/deps/` に同梱 DLL を置き、`--ignored` で実行する。
+    #[test]
+    #[ignore = "実モデルと sherpa-onnx DLL が必要"]
+    fn preview_tracks_partial_and_finalized_text() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let model_dir = root.join("models/sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01");
+        let config = Config {
+            model: "reazonspeech".to_string(),
+            reazonspeech_model_dir: model_dir.clone(),
+            live_preview: true,
+            ..Config::default()
+        };
+        let engine = Engine::build(&config).expect("ReazonSpeech を初期化");
+        let samples = read_wav(&model_dir.join("test_wavs/2.wav"));
+
+        let ring = Arc::new(Mutex::new(RingBuffer::new(samples.len().max(1))));
+        let (tx, _rx) = channel();
+        let shared = Shared::new(
+            config.clone(),
+            Arc::clone(&ring),
+            Arc::new(AtomicU64::new(0)),
+            tx,
+            false,
+            true,
+            None,
+        );
+        let vad = Vad::create_with_model(&config, &root.join("assets/silero_vad.onnx"))
+            .expect("VAD を初期化");
+        let mut session = PreviewSession::new(vad, 0);
+
+        // 100ms ずつ音声を積み、約 190ms ごとに再推論する。
+        let block = 1_600;
+        let mut max_partial_chars = 0;
+        let mut saw_committed = false;
+        let mut saw_tentative = false;
+        let total_blocks = samples.len().div_ceil(block);
+        for (index, chunk) in samples.chunks(block).enumerate() {
+            lock(&ring).push(chunk);
+            if index % 3 == 2 || index + 1 == total_blocks {
+                assert!(
+                    preview_tick(&mut session, &engine, &shared),
+                    "プレビューが途中で停止した"
+                );
+                if let Some(snapshot) = &session.last {
+                    max_partial_chars = max_partial_chars.max(
+                        snapshot.committed.chars().count() + snapshot.tentative.chars().count(),
+                    );
+                    saw_committed |= !snapshot.committed.is_empty();
+                    saw_tentative |= !snapshot.tentative.is_empty();
+                }
+            }
+        }
+
+        // 末尾の区間を確定させる。
+        session.vad.flush();
+        assert!(preview_tick(&mut session, &engine, &shared));
+
+        assert!(max_partial_chars > 0, "仮テキストが一度も出ていない");
+        assert!(saw_committed, "確定部分が一度も出ていない");
+        assert!(saw_tentative, "仮部分が一度も出ていない");
+        assert!(!session.finalized.is_empty(), "VAD 区間が確定していない");
+        let live = shared.preview_snapshot();
+        assert!(!live.is_empty(), "共有プレビューが空のまま");
+        assert!(
+            live.committed.ends_with(&session.finalized),
+            "確定テキストが共有状態へ反映されていない"
+        );
+        assert!(session.segment_start > 0, "区間の先頭が進んでいない");
+        assert!(session.decodes > 0);
+    }
+
+    /// 16-bit PCM の WAV を f32 へ変換する。
+    fn read_wav(path: &Path) -> Vec<f32> {
+        let bytes = std::fs::read(path).unwrap_or_else(|exc| panic!("{}: {exc}", path.display()));
+        assert_eq!(&bytes[0..4], b"RIFF");
+        let mut offset = 12;
+        while offset + 8 <= bytes.len() {
+            let id = &bytes[offset..offset + 4];
+            let size =
+                u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+            let start = offset + 8;
+            if id == b"data" {
+                return bytes[start..start + size]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[lo, hi]| i16::from_le_bytes([*lo, *hi]) as f32 / 32768.0)
+                    .collect();
+            }
+            offset = start + size + (size & 1);
+        }
+        panic!("data チャンクが見つかりません: {}", path.display());
+    }
 }

@@ -18,6 +18,7 @@ mod history;
 mod logging;
 mod models;
 mod overlay;
+mod preview;
 mod sound;
 mod state;
 mod stats;
@@ -25,6 +26,7 @@ mod text;
 mod tray;
 mod ui;
 mod update;
+mod vad;
 mod win;
 
 use std::path::Path;

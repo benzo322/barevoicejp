@@ -40,9 +40,7 @@ HTTPS → HTTP のリダイレクトも拒否する。
   checksums.sha256
   sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2
   sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01.tar.bz2
-  sherpa-onnx-whisper-base.tar.bz2
-  sherpa-onnx-whisper-small.tar.bz2
-  sherpa-onnx-whisper-turbo.tar.bz2
+  sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8.tar.bz2
   encoder.quantized.onnx
   encoder.data
   decoder.onnx
@@ -61,7 +59,7 @@ Haas-ja は `encoder.onnx`（fp32）だけが既にある場合も起動でき�
 ```text
 # BAREVoiceJP models
 7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e  sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2
-911b2083efd7c0dca2ac3b358b75222660dc09fb716d64fbfc417ba6c99ff3de  sherpa-onnx-whisper-base.tar.bz2
+4b0a800ef29f4f4c8667339bf6f60d5bfdc2852ddc9dc5741aea65b6f8d1306b  sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8.tar.bz2
 aba291d61d3d594bc6fb8c7f90acbd980e7bc7bf6b7caaf3965ddc25e6f42fac  encoder.quantized.onnx
 30befbf6aeb75383e6551f5e58de53efdb76972ddc7d0f76070c517899873586  encoder.data
 2947cb5512699cbba753fe45fe221428aadaa9856597debbb7aabe19cc253622  decoder.onnx

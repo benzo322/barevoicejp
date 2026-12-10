@@ -14,6 +14,8 @@
 *.onnx
 *.wav
 sherpa-onnx-*/
+# exe に埋め込む silero VAD (include_bytes!) だけは追跡する
+!assets/silero_vad.onnx
 
 # OS / エディタ・IDE関連
 .vscode/

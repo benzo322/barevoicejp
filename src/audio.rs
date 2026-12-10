@@ -47,7 +47,7 @@ impl RingBuffer {
     }
 
     /// 末尾にサンプルを追加する。容量を超えた分は古いものから捨てる。
-    fn push(&mut self, samples: &[f32]) {
+    pub(crate) fn push(&mut self, samples: &[f32]) {
         let incoming = samples.len();
         if incoming == 0 {
             return;

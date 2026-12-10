@@ -18,7 +18,7 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryW};
@@ -131,6 +131,50 @@ pub(crate) struct Api {
 }
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
+
+/// VAD (音声区間検出) 用の関数ポインタ束。
+///
+/// オフライン認識の [`Api`] とは別に解決する。VAD のシンボルが無い
+/// sherpa-onnx でも、ライブプレビューだけを無効にして通常の音声入力は
+/// 継続できるようにするため。
+pub(crate) struct VadApi {
+    pub(crate) create: unsafe extern "C" fn(*const c_void, f32) -> *const c_void,
+    pub(crate) destroy: unsafe extern "C" fn(*const c_void),
+    pub(crate) accept_waveform: unsafe extern "C" fn(*const c_void, *const f32, i32),
+    pub(crate) empty: unsafe extern "C" fn(*const c_void) -> i32,
+    pub(crate) detected: unsafe extern "C" fn(*const c_void) -> i32,
+    pub(crate) front: unsafe extern "C" fn(*const c_void) -> *const c_void,
+    pub(crate) pop: unsafe extern "C" fn(*const c_void),
+    pub(crate) flush: unsafe extern "C" fn(*const c_void),
+    pub(crate) destroy_segment: unsafe extern "C" fn(*const c_void),
+}
+
+static VAD_API: LazyLock<Result<VadApi, String>> = LazyLock::new(|| {
+    let modules = modules()?;
+    let sherpa = modules.sherpa;
+    // SAFETY: sherpa はロード済みで、各シンボルのシグネチャは c-api.h と一致する。
+    unsafe {
+        Ok(VadApi {
+            create: symbol(sherpa, b"SherpaOnnxCreateVoiceActivityDetector\0")?,
+            destroy: symbol(sherpa, b"SherpaOnnxDestroyVoiceActivityDetector\0")?,
+            accept_waveform: symbol(sherpa, b"SherpaOnnxVoiceActivityDetectorAcceptWaveform\0")?,
+            empty: symbol(sherpa, b"SherpaOnnxVoiceActivityDetectorEmpty\0")?,
+            detected: symbol(sherpa, b"SherpaOnnxVoiceActivityDetectorDetected\0")?,
+            front: symbol(sherpa, b"SherpaOnnxVoiceActivityDetectorFront\0")?,
+            pop: symbol(sherpa, b"SherpaOnnxVoiceActivityDetectorPop\0")?,
+            flush: symbol(sherpa, b"SherpaOnnxVoiceActivityDetectorFlush\0")?,
+            destroy_segment: symbol(sherpa, b"SherpaOnnxDestroySpeechSegment\0")?,
+        })
+    }
+});
+
+/// VAD 用の関数ポインタを返す。
+pub(crate) fn vad_api() -> Result<&'static VadApi, String> {
+    match &*VAD_API {
+        Ok(api) => Ok(api),
+        Err(exc) => Err(exc.clone()),
+    }
+}
 
 /// C-API の関数ポインタを解決する。初回だけ実際の解決を行う。
 pub(crate) fn api() -> Result<&'static Api, String> {

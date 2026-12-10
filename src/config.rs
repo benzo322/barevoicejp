@@ -12,28 +12,21 @@ use serde::{Deserialize, Serialize};
 const SENSEVOICE_DIR_NAME: &str = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17";
 const REAZONSPEECH_DIR_NAME: &str = "sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01";
 const HAAS_JA_DIR_NAME: &str = "Haas-ja-v1.0-onnx";
-const WHISPER_BASE_DIR_NAME: &str = "sherpa-onnx-whisper-base";
-const WHISPER_SMALL_DIR_NAME: &str = "sherpa-onnx-whisper-small";
-const WHISPER_TURBO_DIR_NAME: &str = "sherpa-onnx-whisper-large-v3-turbo";
+const PARAKEET_JA_DIR_NAME: &str = "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8";
 
 /// UI と CLI が受け付けるモデル ID。
-pub(crate) const MODEL_IDS: [&str; 6] = [
-    "sensevoice",
-    "reazonspeech",
-    "haas-ja-v1.0",
-    "whisper-base",
-    "whisper-small",
-    "whisper-turbo",
-];
+pub(crate) const MODEL_IDS: [&str; 4] =
+    ["sensevoice", "reazonspeech", "haas-ja-v1.0", "parakeet-ja"];
+
+/// 廃止した Whisper 系の設定を読み込んだときの移行先。
+pub(crate) const FALLBACK_MODEL: &str = "reazonspeech";
 
 /// モデル ID に対応する展開先ディレクトリ名。
 pub(crate) fn model_dir_name(model: &str) -> &'static str {
     match model {
         "reazonspeech" => REAZONSPEECH_DIR_NAME,
         "haas-ja-v1.0" => HAAS_JA_DIR_NAME,
-        "whisper-base" => WHISPER_BASE_DIR_NAME,
-        "whisper-small" => WHISPER_SMALL_DIR_NAME,
-        "whisper-turbo" => WHISPER_TURBO_DIR_NAME,
+        "parakeet-ja" => PARAKEET_JA_DIR_NAME,
         _ => SENSEVOICE_DIR_NAME,
     }
 }
@@ -47,7 +40,7 @@ pub(crate) const CONFIG_PATH: &str = "config.toml";
 // ユーザーが CLI / `Config` から変更する値は `Config` に置き、ここには
 // 実装上の固定値 (モデル仕様・無音判定・再試行回数など) を集約する。
 // ---------------------------------------------------------------------------
-/// 既定モデル (SenseVoice / ReazonSpeech / Whisper) の特徴量次元。
+/// 既定モデル (SenseVoice / ReazonSpeech) の特徴量次元。
 pub(crate) const FEATURE_DIM: i32 = 80;
 /// Haas-ja-v1.0 (NeMo transducer) の特徴量次元。
 pub(crate) const HAAS_FEATURE_DIM: i32 = 128;
@@ -79,6 +72,22 @@ pub(crate) const FUZZY_LENIENT_THRESHOLD: f64 = 75.0;
 pub(crate) const FUZZY_LENGTH_SLACK: usize = 2;
 /// リングバッファ長の下限 (秒)。
 pub(crate) const MIN_RING_SECONDS: f32 = 1.0;
+/// ライブプレビューで未確定区間を再推論する間隔 (ms)。
+///
+/// 短いほど文字の追従が速い。180〜200ms は推論が追いつきつつ体感で
+/// サクサクに見える範囲。
+pub(crate) const PREVIEW_INTERVAL_MS: u64 = 190;
+/// ライブプレビューの 1 区間の上限 (秒)。
+///
+/// VAD が無音で区切らないまま長引くと再推論が重くなるため、これを超えたら
+/// 強制的に区間を確定して先頭を進める。
+pub(crate) const PREVIEW_MAX_SECONDS: f32 = 10.0;
+/// ライブプレビューとして扱うモデルか。
+///
+/// 速度が足りないモデルは対象外。現状は SenseVoice / ReazonSpeech のみ。
+pub(crate) fn supports_live_preview(model: &str) -> bool {
+    matches!(model, "sensevoice" | "reazonspeech")
+}
 /// ミリ秒と秒の換算。
 pub(crate) const MS_PER_SECOND: u64 = 1_000;
 /// 浮動小数で扱うミリ秒換算。
@@ -354,9 +363,7 @@ pub(crate) struct Config {
     pub(crate) sensevoice_model_dir: PathBuf,
     pub(crate) reazonspeech_model_dir: PathBuf,
     pub(crate) haas_model_dir: PathBuf,
-    pub(crate) whisper_base_model_dir: PathBuf,
-    pub(crate) whisper_small_model_dir: PathBuf,
-    pub(crate) whisper_turbo_model_dir: PathBuf,
+    pub(crate) parakeet_model_dir: PathBuf,
     pub(crate) num_threads: i32,
     pub(crate) provider: String,
     pub(crate) language: String,
@@ -393,6 +400,13 @@ pub(crate) struct Config {
     pub(crate) sound_volume: f32,
     pub(crate) sound_theme: SoundTheme,
     pub(crate) floating_bar: bool,
+    /// 発話中のライブプレビュー (VAD + 逐次再推論)。既定 OFF。
+    pub(crate) live_preview: bool,
+    /// ライブプレビューの認識テキストをデバッグログへ出す。既定 OFF。
+    ///
+    /// 認識本文をログへ残さない既定の方針を守るため、明示的に有効化した
+    /// ときだけ出力する。
+    pub(crate) preview_log_text: bool,
 
     // --- 音響前処理 ---
     pub(crate) highpass: bool,
@@ -423,9 +437,7 @@ impl Default for Config {
             sensevoice_model_dir: default_model_dir(SENSEVOICE_DIR_NAME),
             reazonspeech_model_dir: default_model_dir(REAZONSPEECH_DIR_NAME),
             haas_model_dir: default_model_dir(HAAS_JA_DIR_NAME),
-            whisper_base_model_dir: default_model_dir(WHISPER_BASE_DIR_NAME),
-            whisper_small_model_dir: default_model_dir(WHISPER_SMALL_DIR_NAME),
-            whisper_turbo_model_dir: default_model_dir(WHISPER_TURBO_DIR_NAME),
+            parakeet_model_dir: default_model_dir(PARAKEET_JA_DIR_NAME),
             num_threads: 2,
             provider: "cpu".to_string(),
             language: "ja".to_string(),
@@ -451,6 +463,8 @@ impl Default for Config {
             sound_volume: 0.55,
             sound_theme: SoundTheme::Soft,
             floating_bar: true,
+            live_preview: false,
+            preview_log_text: false,
 
             highpass: false,
             denoise: false,
@@ -507,9 +521,7 @@ impl Config {
         match model {
             "reazonspeech" => self.reazonspeech_model_dir.clone(),
             "haas-ja-v1.0" => self.haas_model_dir.clone(),
-            "whisper-base" => self.whisper_base_model_dir.clone(),
-            "whisper-small" => self.whisper_small_model_dir.clone(),
-            "whisper-turbo" => self.whisper_turbo_model_dir.clone(),
+            "parakeet-ja" => self.parakeet_model_dir.clone(),
             _ => self.sensevoice_model_dir.clone(),
         }
     }
@@ -535,6 +547,12 @@ pub(crate) struct Settings {
     pub(crate) sound_volume: f32,
     pub(crate) sound_theme: String,
     pub(crate) floating_bar: bool,
+    /// 発話中のライブプレビュー (既定 false)。
+    #[serde(default)]
+    pub(crate) live_preview: bool,
+    /// プレビュー本文をデバッグログへ出す (既定 false)。
+    #[serde(default)]
+    pub(crate) preview_log_text: bool,
     /// モデル配布元。空なら公式配布元 (sherpa-onnx GitHub / Hugging Face) から
     /// 直接ダウンロードする。
     /// 自前のサーバー / 共有フォルダを使う場合に指定する。
@@ -601,6 +619,14 @@ impl Settings {
     pub(crate) fn apply_to(&self, config: &mut Config) {
         if MODEL_IDS.contains(&self.model.as_str()) {
             config.model.clone_from(&self.model);
+        } else if self.model.starts_with("whisper") {
+            // Whisper 系は廃止。既存の config.toml はエラーにせず移行する。
+            crate::warn!(
+                "廃止されたモデル {} を {} へ切り替えます",
+                self.model,
+                FALLBACK_MODEL
+            );
+            config.model = FALLBACK_MODEL.to_string();
         }
         if !self.hotkey.trim().is_empty() {
             config.hotkey = self.hotkey.trim().to_string();
@@ -618,6 +644,8 @@ impl Settings {
         config.sound_volume = self.sound_volume.clamp(0.0, 1.0);
         config.sound_theme = SoundTheme::parse(&self.sound_theme);
         config.floating_bar = self.floating_bar;
+        config.live_preview = self.live_preview;
+        config.preview_log_text = self.preview_log_text;
         config.model_base_url = self.model_base_url.trim().to_string();
     }
 
@@ -645,6 +673,8 @@ impl Settings {
             sound_volume: config.sound_volume,
             sound_theme: config.sound_theme.as_str().to_string(),
             floating_bar: config.floating_bar,
+            live_preview: config.live_preview,
+            preview_log_text: config.preview_log_text,
             model_base_url: config.model_base_url.clone(),
         }
     }
@@ -671,6 +701,8 @@ pub(crate) struct Cli {
     paste_delay_ms: Option<u32>,
     restore_clipboard: Option<bool>,
     itn: Option<bool>,
+    live_preview: Option<bool>,
+    preview_log_text: bool,
     /// ファジーマッチを有効にする。
     pub(crate) fuzzy: bool,
     /// 入力デバイス一覧を表示して終了する。
@@ -691,19 +723,17 @@ pub(crate) struct Cli {
 pub(crate) const HELP: &str = "\
 使い方: BAREVoiceJP [オプション]
 
-SenseVoice / ReazonSpeech / Haas-ja / Whisper を使う Push-to-Talk 音声入力 (Windows)
+SenseVoice / ReazonSpeech / Haas-ja を使う Push-to-Talk 音声入力 (Windows)
 
 オプション:
   -h, --help                 このヘルプを表示して終了
   --model NAME               推論モデル: sensevoice (既定), reazonspeech,
-                             haas-ja-v1.0, whisper-base, whisper-small,
-                             whisper-turbo
+                             haas-ja-v1.0, parakeet-ja
   --model-dir DIR            選択したモデルのディレクトリ
   --hotkey KEY               押している間だけ録音するキー (既定: alt_r)
   --paste-modifier MOD       貼り付けの修飾キー (既定: ctrl)
   --device SPEC              入力デバイス番号または名前の一部
   --language LANG            SenseVoice の認識言語 (既定: ja / auto/en/zh/ko/yue)
-                             Whisper は ja 固定
   --num-threads N            CPU 推論スレッド数 (既定: 2)
   --provider NAME            ONNX Runtime provider (既定: cpu)
   --hotwords-score F         ホットワードスコア (現行エンジンは未対応)
@@ -715,6 +745,11 @@ SenseVoice / ReazonSpeech / Haas-ja / Whisper を使う Push-to-Talk 音声入�
   --restore-clipboard / --no-restore-clipboard
                              貼り付け後に元のクリップボードを復元 (既定: OFF)
   --itn / --no-itn           SenseVoice の逆テキスト正規化 (既定: ON)
+  --live-preview / --no-live-preview
+                             発話中に VAD + 逐次再推論で仮テキストを表示
+                             (SenseVoice / ReazonSpeech 限定、既定: OFF)
+  --preview-log-text         ライブプレビューの本文をデバッグログへ出す
+                             (既定: OFF。--debug と併用。認識本文がログに残る)
   --fuzzy                    あいまい一致を有効化 (既定: OFF、完全一致のみ)
   --list-devices             入力デバイス一覧を表示して終了
   --eval FILE                テキスト整形の評価ケース JSON を実行して終了
@@ -764,8 +799,7 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli,
                 let value = take_value("--model")?;
                 if !MODEL_IDS.contains(&value.as_str()) {
                     return Err(format!(
-                        "--model は sensevoice / reazonspeech / haas-ja-v1.0 / \
-                         whisper-base / whisper-small / whisper-turbo のいずれかです: {value}"
+                        "--model は sensevoice / reazonspeech / haas-ja-v1.0 / parakeet-ja のいずれかです: {value}"
                     ));
                 }
                 cli.model = Some(value);
@@ -835,6 +869,9 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli,
             "--no-restore-clipboard" => cli.restore_clipboard = Some(false),
             "--itn" => cli.itn = Some(true),
             "--no-itn" => cli.itn = Some(false),
+            "--live-preview" => cli.live_preview = Some(true),
+            "--no-live-preview" => cli.live_preview = Some(false),
+            "--preview-log-text" => cli.preview_log_text = true,
             "--fuzzy" => cli.fuzzy = true,
             "--list-devices" => cli.list_devices = true,
             "--eval" => cli.eval = Some(PathBuf::from(take_value("--eval")?)),
@@ -900,6 +937,12 @@ impl Config {
         if let Some(value) = cli.itn {
             self.use_itn = value;
         }
+        if let Some(value) = cli.live_preview {
+            self.live_preview = value;
+        }
+        if cli.preview_log_text {
+            self.preview_log_text = true;
+        }
         if cli.fuzzy {
             self.fuzzy = true;
         }
@@ -951,7 +994,7 @@ mod tests {
 
         let settings = Settings {
             first_run: false,
-            model: "whisper-base".to_string(),
+            model: "reazonspeech".to_string(),
             ..Settings::default()
         };
         settings.save(&path).expect("保存");
@@ -977,15 +1020,16 @@ mod tests {
     }
 
     #[test]
-    fn accepts_whisper_models_and_resolves_dirs() {
-        for model in ["whisper-base", "whisper-small", "whisper-turbo"] {
-            let mut config = Config::default();
-            config.apply_cli(
-                &parse_args(["--model".to_string(), model.to_string()]).expect("有効なモデル"),
-            );
-            assert_eq!(config.model, model);
-            assert!(config.model_dir_for(model).ends_with(model_dir_name(model)));
-        }
+    fn accepts_parakeet_model_and_resolves_dir() {
+        let mut config = Config::default();
+        config.apply_cli(
+            &parse_args(["--model".to_string(), "parakeet-ja".to_string()]).expect("有効なモデル"),
+        );
+        assert_eq!(config.model, "parakeet-ja");
+        assert_eq!(
+            config.model_dir_for("parakeet-ja"),
+            config.parakeet_model_dir
+        );
     }
 
     #[test]
@@ -1008,13 +1052,13 @@ mod tests {
         let mut config = Config::default();
         let mut settings = Settings::from_config(&config);
         settings.first_run = false;
-        settings.model = "whisper-small".to_string();
+        settings.model = "reazonspeech".to_string();
         settings.sound_theme = "chime".to_string();
         settings.sound_volume = 2.0;
         settings.num_threads = 99;
         settings.model_base_url = "https://models.example.co.jp/barevoice".to_string();
         settings.apply_to(&mut config);
-        assert_eq!(config.model, "whisper-small");
+        assert_eq!(config.model, "reazonspeech");
         assert_eq!(config.sound_theme, SoundTheme::Chime);
         assert!((config.sound_volume - 1.0).abs() < f32::EPSILON);
         assert_eq!(config.num_threads, 16);
@@ -1178,5 +1222,48 @@ mod tests {
         assert_eq!(settings.model_base_url, "");
         assert!(settings.floating_bar);
         assert!(settings.first_run);
+        assert!(!settings.live_preview);
+        assert!(!settings.preview_log_text);
+    }
+
+    #[test]
+    fn removed_whisper_model_falls_back_to_reazonspeech() {
+        let mut config = Config::default();
+        let settings = Settings {
+            model: "whisper-small".to_string(),
+            ..Settings::default()
+        };
+        settings.apply_to(&mut config);
+        assert_eq!(config.model, FALLBACK_MODEL);
+    }
+
+    #[test]
+    fn live_preview_is_opt_in_and_limited_to_fast_models() {
+        assert!(supports_live_preview("sensevoice"));
+        assert!(supports_live_preview("reazonspeech"));
+        assert!(!supports_live_preview("haas-ja-v1.0"));
+        assert!(!supports_live_preview("parakeet-ja"));
+
+        let mut config = Config::default();
+        assert!(!config.live_preview);
+        config.apply_cli(
+            &parse_args([
+                "--live-preview".to_string(),
+                "--preview-log-text".to_string(),
+            ])
+            .expect("args"),
+        );
+        assert!(config.live_preview);
+        assert!(config.preview_log_text);
+
+        let mut config = Config::default();
+        config.apply_cli(
+            &parse_args([
+                "--live-preview".to_string(),
+                "--no-live-preview".to_string(),
+            ])
+            .expect("args"),
+        );
+        assert!(!config.live_preview);
     }
 }

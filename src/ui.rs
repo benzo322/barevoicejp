@@ -162,6 +162,7 @@ pub(crate) fn run(mut app: App) -> ! {
         Arc::clone(app.level()),
         Arc::clone(app.shared().visual_state()),
         Arc::clone(&enabled),
+        app.shared().preview_state(),
         proxy.clone(),
     ) {
         Ok(overlay) => Some(overlay),
@@ -957,6 +958,8 @@ fn settings_for_ui(settings: &Settings) -> Value {
         "sound_volume": settings.sound_volume,
         "sound_theme": &settings.sound_theme,
         "floating_bar": settings.floating_bar,
+        "live_preview": settings.live_preview,
+        "preview_log_text": settings.preview_log_text,
     })
 }
 
@@ -1032,7 +1035,7 @@ mod tests {
     fn settings_dto_roundtrips_without_losing_values() {
         let original = Settings {
             first_run: false,
-            model: "whisper-small".to_string(),
+            model: "parakeet-ja".to_string(),
             hotkey: "ctrl_r".to_string(),
             autostart: true,
             device: Some("3".to_string()),
@@ -1043,6 +1046,8 @@ mod tests {
             sound_volume: 0.39,
             sound_theme: "chime".to_string(),
             floating_bar: false,
+            live_preview: true,
+            preview_log_text: false,
             model_base_url: "https://models.example/?sig=secret".to_string(),
         };
         let dto = settings_for_ui(&original);

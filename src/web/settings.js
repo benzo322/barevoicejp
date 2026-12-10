@@ -321,6 +321,7 @@ function renderControls() {
   });
   $("#autostartToggle").classList.toggle("on", !!settings.autostart);
   $("#floatingToggle").classList.toggle("on", !!settings.floating_bar);
+  $("#livePreviewToggle").classList.toggle("on", !!settings.live_preview);
   $("#soundStartToggle").classList.toggle("on", !!settings.sound_start);
   $("#soundFinishToggle").classList.toggle("on", !!settings.sound_finish);
   if (document.activeElement !== $("#volume")) {
@@ -584,6 +585,11 @@ $("#autostartToggle").addEventListener("click", () => {
 $("#floatingToggle").addEventListener("click", () => {
   if (!state) return;
   save({ floating_bar: !state.settings.floating_bar });
+});
+
+$("#livePreviewToggle").addEventListener("click", () => {
+  if (!state) return;
+  save({ live_preview: !state.settings.live_preview });
 });
 
 $("#deviceSelect").addEventListener("change", event => {

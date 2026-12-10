@@ -1,13 +1,17 @@
 //! 画面下部のフローティングバー。
 //!
 //! 待機時は細い半透明ライン、録音・推論時は小さなピルへ滑らかに展開する。
-//! Win32 のレイヤードウィンドウに tiny-skia で描画するため、フォーカスを
-//! 奪わず、クリックも透過する。
+//! ライブプレビュー中はそのピル自体を横へ広げ、左端の波形と本文を 1 つの
+//! 半透明カプセルに収める。Win32 のレイヤードウィンドウに tiny-skia で
+//! 描画するため、フォーカスを奪わず、クリックも透過する。
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use cosmic_text::{
+    Attrs, Buffer, Color as TextColor, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
+};
 use tao::event_loop::EventLoopProxy;
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
@@ -34,6 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::preview::PreviewSnapshot;
 use crate::state::VisualState;
 use crate::ui::UiEvent;
 use crate::win::wide;
@@ -64,6 +69,43 @@ const BAR_SIDE_PAD: f32 = 12.0;
 /// バーの最大高さ (論理 px)。
 const BAR_MAX_HEIGHT: f32 = 20.5;
 
+/// プレビュー表示時のウィンドウ幅 (論理 px)。
+const PREVIEW_WIDTH: f32 = 460.0;
+/// カプセル左右のウィンドウ余白 (影と閉じるボタンを含む)。
+const PREVIEW_SIDE_MARGIN: f32 = 18.0;
+/// カプセル上端のウィンドウ余白 (影を含む)。
+const PREVIEW_TOP_MARGIN: f32 = 8.0;
+/// カプセル下端とウィンドウ下端の余白。
+const PREVIEW_BOTTOM_MARGIN: f32 = 10.0;
+/// カプセル内の上下パディング。
+const PREVIEW_PADDING_Y: f32 = 7.0;
+/// 左端の波形エリアの左余白。
+const PREVIEW_WAVE_PAD_LEFT: f32 = 11.0;
+/// 波形エリアの幅。
+const PREVIEW_WAVE_WIDTH: f32 = 22.0;
+/// 波形と本文の間隔。
+const PREVIEW_TEXT_GAP: f32 = 8.0;
+/// 本文の右余白。
+const PREVIEW_PADDING_X: f32 = 12.0;
+/// カプセル左端から本文の描画開始位置まで。
+const PREVIEW_TEXT_LEFT: f32 = PREVIEW_WAVE_PAD_LEFT + PREVIEW_WAVE_WIDTH + PREVIEW_TEXT_GAP;
+/// カプセル内の波形の最大高さ (論理 px)。
+const PREVIEW_WAVE_MAX_HEIGHT: f32 = 12.0;
+/// カプセル内の波形の本数。
+const PREVIEW_WAVE_BARS: usize = 5;
+/// 本文のフォントサイズ (論理 px)。
+const PREVIEW_FONT_SIZE: f32 = 14.0;
+/// 本文の行高 (論理 px)。行間を詰めて 2 行に収める。
+const PREVIEW_LINE_HEIGHT: f32 = 17.0;
+/// 同時に見せる最大行数。超えた分は上へ流す。
+const PREVIEW_MAX_LINES: usize = 2;
+/// カプセルの角丸半径。
+const PREVIEW_RADIUS: f32 = 14.0;
+/// プレビュー本文のフォント。Windows 10/11 標準の日本語 UI フォント。
+const PREVIEW_FONT_FAMILY: &str = "Yu Gothic UI";
+/// 本文の色。確定・仮を区別せず単色の白で描く。
+const PREVIEW_TEXT_COLOR: TextColor = TextColor::rgb(255, 255, 255);
+
 /// マイクレベル・表示状態・有効フラグを共有してバーを作る。
 pub(crate) struct Overlay {
     hwnd: HWND,
@@ -75,6 +117,7 @@ impl Overlay {
         level: Arc<AtomicU32>,
         visual: Arc<AtomicU8>,
         enabled: Arc<AtomicBool>,
+        preview: Arc<Mutex<crate::preview::PreviewSnapshot>>,
         proxy: EventLoopProxy<UiEvent>,
     ) -> Result<Self, String> {
         let class = wide(CLASS_NAME);
@@ -125,7 +168,7 @@ impl Overlay {
                 ));
             }
 
-            let ctx = Box::new(Ctx::new(hwnd, level, visual, enabled, proxy));
+            let ctx = Box::new(Ctx::new(hwnd, level, visual, enabled, preview, proxy));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctx) as isize);
             SetTimer(hwnd, TIMER_ID, 16, None);
             Ok(Self { hwnd })
@@ -148,11 +191,19 @@ struct Ctx {
     level: Arc<AtomicU32>,
     visual: Arc<AtomicU8>,
     enabled: Arc<AtomicBool>,
+    preview: Arc<Mutex<crate::preview::PreviewSnapshot>>,
     proxy: EventLoopProxy<UiEvent>,
     scale: f32,
     surface: Option<Surface>,
     pixmap: Option<Pixmap>,
     unit_circle: Option<Path>,
+    /// プレビュー本文の整形・描画状態。初回のテキスト表示時に作る。
+    text: Option<TextRenderer>,
+    /// 現在表示しているプレビューの行数 (0 = テキスト無し)。
+    preview_lines: usize,
+    /// ウィンドウ全体の論理サイズ。プレビュー行数に応じて上へ伸びる。
+    window_width: f32,
+    window_height: f32,
     /// 現在の論理サイズ。待機ラインと録音ピルの間を補間する。
     width: f32,
     height: f32,
@@ -172,6 +223,7 @@ impl Ctx {
         level: Arc<AtomicU32>,
         visual: Arc<AtomicU8>,
         enabled: Arc<AtomicBool>,
+        preview: Arc<Mutex<crate::preview::PreviewSnapshot>>,
         proxy: EventLoopProxy<UiEvent>,
     ) -> Self {
         let mut ctx = Self {
@@ -179,11 +231,16 @@ impl Ctx {
             level,
             visual,
             enabled,
+            preview,
             proxy,
             scale: 1.0,
             surface: None,
             pixmap: None,
             unit_circle: PathBuilder::from_circle(0.0, 0.0, 1.0),
+            text: None,
+            preview_lines: 0,
+            window_width: WINDOW_WIDTH,
+            window_height: WINDOW_HEIGHT,
             width: IDLE_WIDTH,
             height: IDLE_HEIGHT,
             heights: [2.2; BAR_COUNT],
@@ -217,7 +274,7 @@ impl Ctx {
         let mut work: RECT = unsafe { std::mem::zeroed() };
         // SAFETY: 出力先は有効な RECT。
         let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0) };
-        let (width, height) = pixel_size(scale);
+        let (width, height) = pixel_size(self.window_width, self.window_height, scale);
         let (x, y) = if ok != 0 {
             (
                 work.left + ((work.right - work.left) - width) / 2,
@@ -232,8 +289,86 @@ impl Ctx {
         }
     }
 
+    /// ウィンドウサイズが変わったとき、下端を固定したまま位置と大きさを更新する。
+    fn apply_window_size(&mut self) {
+        let (width, height) = pixel_size(self.window_width, self.window_height, self.scale);
+        // SAFETY: 作成済みウィンドウの位置とサイズを更新する。
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                self.window_x(width),
+                self.window_y(height),
+                width,
+                height,
+                SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// プレビュー行数に応じたウィンドウの論理サイズ。
+    fn target_window_size(&self, lines: usize) -> (f32, f32) {
+        preview_window_size(lines)
+    }
+
+    /// ピル本体の物理矩形。プレビュー中は下端を固定したまま上へ伸びる。
+    fn pill_rect(&self) -> Rect {
+        let scale = self.scale;
+        let width = (self.width * scale).max(1.0);
+        let height = (self.height * scale).max(1.0);
+        if self.preview_lines == 0 {
+            return content_rect(self.width, self.height, scale);
+        }
+        Rect::from_xywh(
+            (self.window_width * scale - width) * 0.5,
+            self.window_height * scale - PREVIEW_BOTTOM_MARGIN * scale - height,
+            width,
+            height,
+        )
+        .unwrap_or_else(|| Rect::from_xywh(0.0, 0.0, 1.0, 1.0).expect("1x1 の有効な矩形"))
+    }
+
+    /// 共有プレビューを読み、必要なら整形し直して表示行数を返す。
+    fn refresh_text(&mut self) -> usize {
+        let snapshot = {
+            let preview = self
+                .preview
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            preview.clone()
+        };
+        let has_text = !snapshot.committed.is_empty() || !snapshot.tentative.is_empty();
+        if !has_text {
+            self.preview_lines = 0;
+            return 0;
+        }
+
+        if self.text.is_none() {
+            self.text = Some(TextRenderer::new(self.scale));
+        }
+        let width_px = preview_text_width() * self.scale;
+        let Some(text) = self.text.as_mut() else {
+            self.preview_lines = 0;
+            return 0;
+        };
+        let lines = text.update(&snapshot, width_px, self.scale);
+        self.preview_lines = lines.min(PREVIEW_MAX_LINES);
+        self.preview_lines
+    }
+
+    /// ウィンドウサイズを目標値へ更新する。変わったら `true`。
+    fn update_window_size(&mut self, lines: usize) -> bool {
+        let (width, height) = self.target_window_size(lines);
+        if (width - self.window_width).abs() < 0.5 && (height - self.window_height).abs() < 0.5 {
+            return false;
+        }
+        self.window_width = width;
+        self.window_height = height;
+        true
+    }
+
     fn hit_rect(&self) -> Rect {
-        let rect = content_rect(self.width, self.height, self.scale);
+        let rect = self.pill_rect();
         let pad_y = if self.height < 8.0 {
             4.5 * self.scale
         } else {
@@ -250,7 +385,7 @@ impl Ctx {
     }
 
     fn is_close(&self, x: f32, y: f32) -> bool {
-        let rect = content_rect(self.width, self.height, self.scale);
+        let rect = self.pill_rect();
         let (cx, cy) = close_center(rect, self.scale);
         let radius = 7.0 * self.scale;
         let dx = x - cx;
@@ -321,6 +456,7 @@ impl Ctx {
         }
 
         if !enabled {
+            self.preview_lines = 0;
             if self.visible {
                 self.alpha -= 0.09;
                 if self.alpha <= 0.0 {
@@ -337,13 +473,20 @@ impl Ctx {
             return;
         }
 
+        // プレビュー本文を整形し、行数に応じてウィンドウを上へ広げる。
+        let lines = self.refresh_text();
+        let resized = self.update_window_size(lines);
+        if resized && self.visible {
+            self.apply_window_size();
+        }
+
         if !self.visible {
             self.reposition();
             self.visible = true;
             self.alpha = 0.0;
             // SAFETY: フォーカスを奪わず最前面に表示する。
             unsafe {
-                let (width, height) = pixel_size(self.scale);
+                let (width, height) = pixel_size(self.window_width, self.window_height, self.scale);
                 SetWindowPos(
                     self.hwnd,
                     HWND_TOPMOST,
@@ -358,20 +501,30 @@ impl Ctx {
 
         self.alpha = (self.alpha + 0.16).min(1.0);
         let active = state != VisualState::Idle;
+        // プレビューが消えたら、広いカプセルが縮んだウィンドウからはみ出さない
+        // よう即座に通常ピルまで戻す (残りは下の補間で滑らかに縮む)。
+        if lines == 0 {
+            self.width = self.width.min(ACTIVE_WIDTH);
+        }
         // 待機中だけホバーで一回り膨らませ、クリック可能であることを示す。
         let idle_hover = if active { 0.0 } else { self.hover_t };
-        let target_width = if active {
+        let target_width = if lines > 0 {
+            preview_capsule_width()
+        } else if active {
             ACTIVE_WIDTH
         } else {
             IDLE_WIDTH + (IDLE_HOVER_WIDTH - IDLE_WIDTH) * idle_hover
         };
-        let target_height = if active {
+        let target_height = if lines > 0 {
+            preview_capsule_height(lines)
+        } else if active {
             ACTIVE_HEIGHT
         } else {
             IDLE_HEIGHT + (IDLE_HOVER_HEIGHT - IDLE_HEIGHT) * idle_hover
         };
         let width_speed = if target_width > self.width {
-            0.34
+            // 本文が乗り始めたら素早く横へ広げ、文字の出遅れを抑える。
+            if lines > 0 { 0.55 } else { 0.34 }
         } else {
             0.20
         };
@@ -415,7 +568,7 @@ impl Ctx {
 
     /// 現在のサイズ・状態でピルと波形を描き、レイヤードウィンドウへ転送する。
     fn render(&mut self, state: VisualState) {
-        let (width, height) = pixel_size(self.scale);
+        let (width, height) = pixel_size(self.window_width, self.window_height, self.scale);
         let (width_u32, height_u32) = (width as u32, height as u32);
         if self
             .surface
@@ -425,14 +578,8 @@ impl Ctx {
             self.surface = Surface::new(width_u32, height_u32);
             self.pixmap = Pixmap::new(width_u32, height_u32);
         }
-        let (Some(surface), Some(pixmap)) = (self.surface.as_ref(), self.pixmap.as_mut()) else {
-            crate::warn!("オーバーレイの描画面を確保できません");
-            return;
-        };
-        pixmap.fill(Color::TRANSPARENT);
-
         let scale = self.scale;
-        let base_rect = content_rect(self.width, self.height, scale);
+        let base_rect = self.pill_rect();
         let lift = self.hover_t * 2.2 * scale;
         let rect = Rect::from_xywh(
             base_rect.left(),
@@ -441,11 +588,24 @@ impl Ctx {
             base_rect.height(),
         )
         .unwrap_or(base_rect);
+        let preview_lines = self.preview_lines;
+        let in_preview = preview_lines > 0;
         let gate = ((self.height - IDLE_HEIGHT) / (ACTIVE_HEIGHT - IDLE_HEIGHT)).clamp(0.0, 1.0);
+
+        let (Some(surface), Some(pixmap)) = (self.surface.as_ref(), self.pixmap.as_mut()) else {
+            crate::warn!("オーバーレイの描画面を確保できません");
+            return;
+        };
+        pixmap.fill(Color::TRANSPARENT);
 
         // 柔らかいアンビエントシャドウ。待機ラインは白背景でも見えるよう濃めにする。
         let idle = (1.0 - gate).powf(1.4);
-        for (index, path) in shadow_paths(rect, scale).iter().enumerate() {
+        let shadow_radius = if in_preview {
+            PREVIEW_RADIUS * scale
+        } else {
+            rect.height() * 0.5
+        };
+        for (index, path) in shadow_paths(rect, scale, shadow_radius).iter().enumerate() {
             let alpha = ((2.0 + index as f32 * 1.5) * (0.28 + 0.72 * gate)
                 + (5.0 + index as f32 * 2.2) * idle) as u8;
             let mut paint = Paint::default();
@@ -453,33 +613,23 @@ impl Ctx {
             pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
         }
 
-        if let Some(pill) = rounded_rect(rect, rect.height() * 0.5) {
-            let fill = Paint {
-                shader: background_shader(rect),
-                anti_alias: true,
-                ..Paint::default()
-            };
+        if let Some(pill) = rounded_rect(
+            rect,
+            if in_preview {
+                PREVIEW_RADIUS * scale
+            } else {
+                rect.height() * 0.5
+            },
+        ) {
+            // 待機・録音・プレビューを問わず、常に同じ半透明ダーク。
+            // 背後の画面が透け、白い枠だけが輪郭を締める。
+            let mut fill = Paint::default();
+            fill.set_color(Color::from_rgba8(16, 19, 26, 153));
+            fill.anti_alias = true;
             pixmap.fill_path(&pill, &fill, FillRule::Winding, Transform::identity(), None);
 
-            // 待機時は淡いブルーのラインとして視認できるよう色を足す。
-            if gate < 0.98 {
-                let mut tint = Paint::default();
-                tint.set_color(Color::from_rgba8(
-                    201,
-                    221,
-                    244,
-                    ((1.0 - gate) * 120.0) as u8,
-                ));
-                pixmap.fill_path(&pill, &tint, FillRule::Winding, Transform::identity(), None);
-            }
-
             let mut edge = Paint::default();
-            edge.set_color(Color::from_rgba8(
-                (150.0 + 36.0 * gate) as u8,
-                (172.0 + 34.0 * gate) as u8,
-                (198.0 + 33.0 * gate) as u8,
-                (120.0 + 60.0 * gate) as u8,
-            ));
+            edge.set_color(Color::from_rgba8(255, 255, 255, 38));
             pixmap.stroke_path(
                 &pill,
                 &edge,
@@ -490,54 +640,60 @@ impl Ctx {
                 Transform::identity(),
                 None,
             );
-
-            if rect.height() > 7.0 * scale {
-                let mut highlight = Paint::default();
-                highlight.set_color(Color::from_rgba8(
-                    255,
-                    255,
-                    255,
-                    (120.0 + 80.0 * gate) as u8,
-                ));
-                pixmap.stroke_path(
-                    &pill,
-                    &highlight,
-                    &Stroke {
-                        width: 0.7 * scale,
-                        ..Stroke::default()
-                    },
-                    Transform::from_translate(0.0, 0.55 * scale),
-                    None,
-                );
-            }
         }
 
-        // 上辺のきらめきは録音時だけ。
-        if gate > 0.18 {
-            let mut glint = Paint::default();
-            glint.set_color(Color::from_rgba8(255, 255, 255, (110.0 * gate) as u8));
-            let glint_rect = Rect::from_xywh(
-                rect.left() + rect.width() * 0.18,
-                rect.top() + 1.2 * scale,
-                rect.width() * 0.64,
-                0.8 * scale,
+        if in_preview {
+            // 左端のコンパクトな波形だけをカプセル内に置く。
+            let wave = Rect::from_xywh(
+                rect.left() + PREVIEW_WAVE_PAD_LEFT * scale,
+                rect.top(),
+                PREVIEW_WAVE_WIDTH * scale,
+                rect.height(),
+            )
+            .unwrap_or(rect);
+            Self::render_bars(
+                pixmap,
+                state,
+                wave,
+                scale,
+                gate,
+                &mut self.heights,
+                &self.unit_circle,
+                self.state_since,
+                &self.level,
+                0.0,
+                PREVIEW_WAVE_BARS,
+                PREVIEW_WAVE_MAX_HEIGHT * scale,
             );
-            if let Some(glint_rect) = glint_rect {
-                pixmap.fill_rect(glint_rect, &glint, Transform::identity(), None);
-            }
+        } else {
+            Self::render_bars(
+                pixmap,
+                state,
+                rect,
+                scale,
+                gate,
+                &mut self.heights,
+                &self.unit_circle,
+                self.state_since,
+                &self.level,
+                BAR_SIDE_PAD * scale,
+                BAR_COUNT,
+                BAR_MAX_HEIGHT * scale,
+            );
         }
 
-        Self::render_bars(
-            pixmap,
-            state,
-            rect,
-            scale,
-            gate,
-            &mut self.heights,
-            &self.unit_circle,
-            self.state_since,
-            &self.level,
-        );
+        // 本文は純白のみ。影は敷かない。
+        if in_preview {
+            let capsule_width = preview_capsule_width() * scale;
+            let capsule_height = preview_capsule_height(preview_lines) * scale;
+            let settled = (rect.width() - capsule_width).abs() < 1.0
+                && (rect.height() - capsule_height).abs() < 1.0;
+            if settled && let Some(text) = self.text.as_mut() {
+                let origin_x = rect.left() + PREVIEW_TEXT_LEFT * scale;
+                let origin_y = rect.top() + PREVIEW_PADDING_Y * scale;
+                text.draw(pixmap, origin_x, origin_y, preview_lines);
+            }
+        }
 
         if self.hover_t > 0.04 {
             let (cx, cy) = close_center(rect, scale);
@@ -621,24 +777,30 @@ impl Ctx {
         unit_circle: &Option<Path>,
         state_since: Instant,
         level: &AtomicU32,
+        side_pad: f32,
+        bar_count: usize,
+        max_height: f32,
     ) {
         if gate <= 0.02 {
             return;
         }
+        let bar_count = bar_count.clamp(2, BAR_COUNT);
+        let heights = &mut heights[..bar_count];
 
         let center_y = rect.top() + rect.height() * 0.5;
         let center_x = rect.left() + rect.width() * 0.5;
-        // 24本をほぼ隙間なく並べる。ピルがまだ細い間は外へはみ出すため描かない。
-        let available = (rect.width() - BAR_SIDE_PAD * 2.0 * scale).max(1.0);
+        // バーをほぼ隙間なく並べる。ピルがまだ細い間は外へはみ出すため描かない。
+        let available = (rect.width() - side_pad * 2.0).max(1.0);
         let target_gap = BAR_GAP * scale;
-        let bar_width = ((available - target_gap * (BAR_COUNT as f32 - 1.0)) / BAR_COUNT as f32)
+        let bar_width = ((available - target_gap * (bar_count as f32 - 1.0)) / bar_count as f32)
             .clamp(2.0 * scale, 3.0 * scale);
-        let gap = (available - bar_width * BAR_COUNT as f32) / (BAR_COUNT as f32 - 1.0);
+        let gap = (available - bar_width * bar_count as f32) / (bar_count as f32 - 1.0);
         if gap < 2.0 * scale {
             return;
         }
-        let group_width = BAR_COUNT as f32 * bar_width + (BAR_COUNT as f32 - 1.0) * gap;
+        let group_width = bar_count as f32 * bar_width + (bar_count as f32 - 1.0) * gap;
         let start_x = rect.left() + (rect.width() - group_width) * 0.5;
+        let glow_scale = (max_height / (BAR_MAX_HEIGHT * scale)).clamp(0.3, 1.0);
 
         let elapsed = state_since.elapsed().as_secs_f32();
         match state {
@@ -648,16 +810,16 @@ impl Ctx {
                 let normalized = (rms.max(0.0) * 14.0).sqrt().clamp(0.0, 1.0);
                 let phase = elapsed * 7.4;
                 for (index, current) in heights.iter_mut().enumerate() {
-                    let x = index as f32 / (BAR_COUNT as f32 - 1.0) * 2.0 - 1.0;
+                    let x = index as f32 / (bar_count as f32 - 1.0) * 2.0 - 1.0;
                     let bell = (-2.8 * x * x).exp();
                     // 中央から左右へ流れる成分と、微小な揺らぎを重ねる。
                     let ripple = (phase - index as f32 * 0.42).sin();
                     let shimmer = noise(elapsed * 9.0 + index as f32 * 2.17);
                     let target = (2.4
-                        + normalized * (4.5 + 13.5 * bell)
+                        + normalized * (4.5 + 13.5 * bell) * glow_scale
                         + ripple * 0.35 * (0.35 + 0.65 * bell)
                         + shimmer * 0.30 * (0.25 + 0.75 * bell))
-                        .clamp(2.0, BAR_MAX_HEIGHT);
+                        .clamp(2.0, max_height.max(2.0));
                     let coefficient = if target > *current { 0.82 } else { 0.42 };
                     *current += (target - *current) * coefficient;
                 }
@@ -665,7 +827,7 @@ impl Ctx {
             VisualState::Processing | VisualState::Pasting => {
                 let pulse = (elapsed * 9.0).sin() * 0.5 + 0.5;
                 for height in heights.iter_mut() {
-                    let target = 2.0 + pulse * 2.5;
+                    let target = (2.0 + pulse * 2.5).min(max_height.max(2.0));
                     *height += (target - *height) * 0.32;
                 }
             }
@@ -688,7 +850,7 @@ impl Ctx {
             let pulse = (elapsed * 9.0).sin() * 0.5 + 0.5;
             let mut glow = Paint::default();
             glow.set_color(Color::from_rgba8(99, 102, 241, (22.0 * gate) as u8));
-            let radius = (9.0 + pulse * 4.0) * scale * gate.max(0.35);
+            let radius = (9.0 + pulse * 4.0) * scale * gate.max(0.35) * glow_scale;
             pixmap.fill_path(
                 circle,
                 &glow,
@@ -697,7 +859,7 @@ impl Ctx {
                 None,
             );
             glow.set_color(Color::from_rgba8(129, 140, 248, (42.0 * gate) as u8));
-            let radius = (5.0 + pulse * 2.0) * scale * gate.max(0.35);
+            let radius = (5.0 + pulse * 2.0) * scale * gate.max(0.35) * glow_scale;
             pixmap.fill_path(
                 circle,
                 &glow,
@@ -720,7 +882,7 @@ impl Ctx {
         for (index, height) in heights.iter().enumerate() {
             let original_x = start_x + index as f32 * (bar_width + gap);
             let x = original_x + (center_x - original_x) * converge;
-            let height = (*height * gate).clamp(0.0, BAR_MAX_HEIGHT * scale);
+            let height = (*height * gate).clamp(0.0, max_height);
             if height < 1.0 * scale {
                 continue;
             }
@@ -752,6 +914,128 @@ impl Ctx {
             }
         }
     }
+}
+
+/// cosmic-text で整形し、Swash のグリフを tiny-skia の Pixmap へ合成する。
+///
+/// テキストは変更時 (約 190ms 間隔) と DPI 変更時だけ整形する。
+struct TextRenderer {
+    font_system: FontSystem,
+    cache: SwashCache,
+    buffer: Buffer,
+    cached: PreviewSnapshot,
+    cached_width: f32,
+    cached_scale: f32,
+    lines: usize,
+}
+
+impl TextRenderer {
+    fn new(scale: f32) -> Self {
+        let mut font_system = FontSystem::new();
+        let metrics = Metrics::new(PREVIEW_FONT_SIZE * scale, PREVIEW_LINE_HEIGHT * scale);
+        let buffer = Buffer::new(&mut font_system, metrics);
+        Self {
+            font_system,
+            cache: SwashCache::new(),
+            buffer,
+            cached: PreviewSnapshot::default(),
+            cached_width: -1.0,
+            cached_scale: -1.0,
+            lines: 0,
+        }
+    }
+
+    /// テキストを整形し、折返し後の総行数を返す。
+    fn update(&mut self, snapshot: &PreviewSnapshot, width: f32, scale: f32) -> usize {
+        if self.cached == *snapshot
+            && (self.cached_width - width).abs() < 0.5
+            && (self.cached_scale - scale).abs() < 0.001
+        {
+            return self.lines;
+        }
+
+        let metrics = Metrics::new(PREVIEW_FONT_SIZE * scale, PREVIEW_LINE_HEIGHT * scale);
+        self.buffer.set_metrics_and_size(
+            &mut self.font_system,
+            metrics,
+            Some(width.max(1.0)),
+            None,
+        );
+        self.buffer
+            .set_wrap(&mut self.font_system, Wrap::WordOrGlyph);
+
+        let family = || Family::Name(PREVIEW_FONT_FAMILY);
+        let base = Attrs::new().family(family()).color(PREVIEW_TEXT_COLOR);
+        let text = Attrs::new().family(family()).color(PREVIEW_TEXT_COLOR);
+
+        // 空のスパンは渡さない (行頭に余計なスパンを置かない)。
+        // 確定・仮で色を分けず、同じ白のまま連結して描く。
+        let mut spans: Vec<(&str, Attrs)> = Vec::with_capacity(2);
+        if !snapshot.committed.is_empty() {
+            spans.push((snapshot.committed.as_str(), text.clone()));
+        }
+        if !snapshot.tentative.is_empty() {
+            spans.push((snapshot.tentative.as_str(), text));
+        }
+        self.buffer
+            .set_rich_text(&mut self.font_system, spans, &base, Shaping::Advanced, None);
+        self.lines = self.buffer.layout_runs().count();
+        self.cached = snapshot.clone();
+        self.cached_width = width;
+        self.cached_scale = scale;
+        self.lines
+    }
+
+    /// 最後の `visible_lines` 行だけをカプセル内へ描く。
+    fn draw(&mut self, pixmap: &mut Pixmap, origin_x: f32, origin_y: f32, visible_lines: usize) {
+        if self.lines == 0 || visible_lines == 0 {
+            return;
+        }
+        let first = self.lines.saturating_sub(visible_lines);
+        let mut first_top = None;
+        for (index, run) in self.buffer.layout_runs().enumerate() {
+            if index < first {
+                continue;
+            }
+            let base_top = *first_top.get_or_insert(run.line_top);
+            let offset_y = origin_y - base_top;
+            for glyph in run.glyphs {
+                let color = glyph.color_opt.unwrap_or(PREVIEW_TEXT_COLOR);
+                let physical = glyph.physical((origin_x, offset_y + run.line_y), 1.0);
+                self.cache.with_pixels(
+                    &mut self.font_system,
+                    physical.cache_key,
+                    color,
+                    |x, y, pixel| {
+                        blend_text_pixel(pixmap, physical.x + x, physical.y + y, pixel);
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// テキストの被覆率を、tiny-skia の premultiplied RGBA へ合成する。
+fn blend_text_pixel(pixmap: &mut Pixmap, x: i32, y: i32, color: TextColor) {
+    let width = pixmap.width() as i32;
+    let height = pixmap.height() as i32;
+    if x < 0 || y < 0 || x >= width || y >= height {
+        return;
+    }
+    let [src_r, src_g, src_b, src_a] = color.as_rgba();
+    if src_a == 0 {
+        return;
+    }
+    let offset = ((y * width + x) * 4) as usize;
+    let data = pixmap.data_mut();
+    let source_alpha = src_a as u32;
+    let inverse = 255 - source_alpha;
+    data[offset] = ((src_r as u32 * source_alpha + data[offset] as u32 * inverse) / 255) as u8;
+    data[offset + 1] =
+        ((src_g as u32 * source_alpha + data[offset + 1] as u32 * inverse) / 255) as u8;
+    data[offset + 2] =
+        ((src_b as u32 * source_alpha + data[offset + 2] as u32 * inverse) / 255) as u8;
+    data[offset + 3] = (source_alpha + data[offset + 3] as u32 * inverse / 255) as u8;
 }
 
 impl Drop for Ctx {
@@ -896,11 +1180,38 @@ fn close_center(rect: Rect, scale: f32) -> (f32, f32) {
     (rect.right() + 9.0 * scale, rect.top() + rect.height() * 0.5)
 }
 
-fn pixel_size(scale: f32) -> (i32, i32) {
+fn pixel_size(window_width: f32, window_height: f32, scale: f32) -> (i32, i32) {
     (
-        (WINDOW_WIDTH * scale).round() as i32,
-        (WINDOW_HEIGHT * scale).round() as i32,
+        (window_width * scale).round().max(1.0) as i32,
+        (window_height * scale).round().max(1.0) as i32,
     )
+}
+
+/// プレビューカプセルの幅 (論理 px)。
+fn preview_capsule_width() -> f32 {
+    PREVIEW_WIDTH - PREVIEW_SIDE_MARGIN * 2.0
+}
+
+/// 行数に応じたカプセルの高さ (論理 px)。最大 2 行で頭打ちにする。
+fn preview_capsule_height(lines: usize) -> f32 {
+    let lines = lines.clamp(1, PREVIEW_MAX_LINES);
+    lines as f32 * PREVIEW_LINE_HEIGHT + PREVIEW_PADDING_Y * 2.0
+}
+
+/// カプセル内で本文が折り返せる幅 (論理 px)。
+fn preview_text_width() -> f32 {
+    preview_capsule_width() - PREVIEW_TEXT_LEFT - PREVIEW_PADDING_X
+}
+
+/// プレビュー行数に応じたウィンドウの論理サイズ。
+///
+/// カプセルの下端は `PREVIEW_BOTTOM_MARGIN` で固定し、行が増えた分だけ上へ伸びる。
+fn preview_window_size(lines: usize) -> (f32, f32) {
+    if lines == 0 {
+        return (WINDOW_WIDTH, WINDOW_HEIGHT);
+    }
+    let height = PREVIEW_TOP_MARGIN + preview_capsule_height(lines) + PREVIEW_BOTTOM_MARGIN;
+    (PREVIEW_WIDTH, height)
 }
 
 fn content_rect(width: f32, height: f32, scale: f32) -> Rect {
@@ -918,7 +1229,7 @@ fn content_rect(width: f32, height: f32, scale: f32) -> Rect {
     .unwrap_or_else(|| Rect::from_xywh(0.0, 0.0, 1.0, 1.0).expect("1x1 の有効な矩形"))
 }
 
-fn shadow_paths(rect: Rect, scale: f32) -> Vec<Path> {
+fn shadow_paths(rect: Rect, scale: f32, radius: f32) -> Vec<Path> {
     let mut paths = Vec::with_capacity(7);
     for step in 0..7 {
         let expand = (6.0 - step as f32) * 1.15 * scale;
@@ -930,7 +1241,7 @@ fn shadow_paths(rect: Rect, scale: f32) -> Vec<Path> {
         ) else {
             continue;
         };
-        if let Some(path) = rounded_rect(expanded, expanded.height() * 0.5) {
+        if let Some(path) = rounded_rect(expanded, radius + expand) {
             paths.push(path);
         }
     }
@@ -983,27 +1294,11 @@ fn rounded_rect(rect: Rect, radius: f32) -> Option<Path> {
     builder.finish()
 }
 
-fn background_shader(rect: Rect) -> Shader<'static> {
-    let stops = vec![
-        GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 236)),
-        GradientStop::new(0.55, Color::from_rgba8(250, 252, 255, 214)),
-        GradientStop::new(1.0, Color::from_rgba8(234, 244, 255, 196)),
-    ];
-    LinearGradient::new(
-        tiny_skia::Point::from_xy(rect.left(), rect.top()),
-        tiny_skia::Point::from_xy(rect.left(), rect.bottom()),
-        stops,
-        SpreadMode::Pad,
-        Transform::identity(),
-    )
-    .unwrap_or_else(|| Shader::SolidColor(Color::from_rgba8(255, 255, 255, 220)))
-}
-
 fn bar_shader(start: f32, end: f32) -> Shader<'static> {
     let stops = vec![
-        GradientStop::new(0.0, Color::from_rgba8(56, 189, 248, 255)),
-        GradientStop::new(0.52, Color::from_rgba8(96, 165, 250, 255)),
-        GradientStop::new(1.0, Color::from_rgba8(99, 102, 241, 255)),
+        GradientStop::new(0.0, Color::from_rgba8(103, 232, 249, 255)),
+        GradientStop::new(0.52, Color::from_rgba8(129, 140, 248, 255)),
+        GradientStop::new(1.0, Color::from_rgba8(167, 139, 250, 255)),
     ];
     LinearGradient::new(
         tiny_skia::Point::from_xy(start, 0.0),
@@ -1012,13 +1307,13 @@ fn bar_shader(start: f32, end: f32) -> Shader<'static> {
         SpreadMode::Pad,
         Transform::identity(),
     )
-    .unwrap_or_else(|| Shader::SolidColor(Color::from_rgba8(99, 102, 241, 255)))
+    .unwrap_or_else(|| Shader::SolidColor(Color::from_rgba8(129, 140, 248, 255)))
 }
 
 fn glow_shader(start: f32, end: f32) -> Shader<'static> {
     let stops = vec![
-        GradientStop::new(0.0, Color::from_rgba8(56, 189, 248, 10)),
-        GradientStop::new(1.0, Color::from_rgba8(99, 102, 241, 7)),
+        GradientStop::new(0.0, Color::from_rgba8(103, 232, 249, 26)),
+        GradientStop::new(1.0, Color::from_rgba8(167, 139, 250, 20)),
     ];
     LinearGradient::new(
         tiny_skia::Point::from_xy(start, 0.0),
@@ -1027,7 +1322,7 @@ fn glow_shader(start: f32, end: f32) -> Shader<'static> {
         SpreadMode::Pad,
         Transform::identity(),
     )
-    .unwrap_or_else(|| Shader::SolidColor(Color::from_rgba8(99, 102, 241, 22)))
+    .unwrap_or_else(|| Shader::SolidColor(Color::from_rgba8(129, 140, 248, 30)))
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -1130,4 +1425,79 @@ unsafe fn ctx(hwnd: HWND) -> Option<&'static mut Ctx> {
     let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Ctx;
     // SAFETY: ポインタはウィンドウが存続する間だけ有効。
     unsafe { pointer.as_mut() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_is_one_capsule_of_at_most_two_lines() {
+        // テキストが無い待機中は従来のコンパクトなピルのまま。
+        assert_eq!(preview_window_size(0), (WINDOW_WIDTH, WINDOW_HEIGHT));
+
+        let capsule = preview_capsule_width();
+        assert!(capsule < PREVIEW_WIDTH, "カプセルがウィンドウ幅いっぱい");
+        assert!(capsule > ACTIVE_WIDTH, "ピルより広がらない");
+        assert_eq!(preview_window_size(1).0, PREVIEW_WIDTH);
+        assert_eq!(preview_window_size(2).0, PREVIEW_WIDTH);
+
+        let one = preview_window_size(1).1;
+        let two = preview_window_size(2).1;
+        assert!(two > one, "2行目で高くならない");
+        assert_eq!(
+            preview_window_size(3),
+            preview_window_size(2),
+            "3行以上は2行に頭打ちにならない"
+        );
+        assert_eq!(
+            two,
+            PREVIEW_TOP_MARGIN + preview_capsule_height(PREVIEW_MAX_LINES) + PREVIEW_BOTTOM_MARGIN
+        );
+        assert!(two < 80.0, "2行カプセルが高すぎる: {two}");
+
+        // 下端を固定したまま上へ伸びる。
+        assert_eq!(
+            two - PREVIEW_BOTTOM_MARGIN,
+            PREVIEW_TOP_MARGIN + preview_capsule_height(PREVIEW_MAX_LINES)
+        );
+    }
+
+    #[test]
+    fn renders_all_text_white_without_shadow() {
+        let snapshot = PreviewSnapshot {
+            committed: "確定したテキスト".to_string(),
+            tentative: "仮の続き".to_string(),
+        };
+        let mut renderer = TextRenderer::new(1.0);
+        let lines = renderer.update(&snapshot, preview_text_width(), 1.0);
+        assert!(lines >= 1, "テキストが整形されていない");
+
+        for run in renderer.buffer.layout_runs() {
+            for glyph in run.glyphs {
+                assert_eq!(
+                    glyph.color_opt,
+                    Some(PREVIEW_TEXT_COLOR),
+                    "確定・仮で色が分かれている"
+                );
+            }
+        }
+
+        let mut pixmap = Pixmap::new(460, 120).expect("pixmap");
+        pixmap.fill(Color::TRANSPARENT);
+        renderer.draw(&mut pixmap, 16.0, 10.0, lines);
+
+        let mut painted = 0;
+        for pixel in pixmap.data().as_chunks::<4>().0 {
+            if pixel[3] == 0 {
+                continue;
+            }
+            painted += 1;
+            // 白のみを描くので、被覆率ぶんの同値 RGB とアルファだけが残る。
+            assert_eq!(pixel[0], pixel[1], "色付きのピクセルが混ざっている");
+            assert_eq!(pixel[1], pixel[2], "色付きのピクセルが混ざっている");
+            assert_eq!(pixel[0], pixel[3], "影など別色のピクセルが混ざっている");
+        }
+        assert!(painted > 0, "テキストが1ピクセルも描かれていない");
+    }
 }
