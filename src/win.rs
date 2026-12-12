@@ -8,6 +8,8 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
@@ -26,7 +28,7 @@ use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, ReleaseCapture, SendInput,
     VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
@@ -34,11 +36,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GetForegroundWindow, HHOOK, HTCAPTION, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST,
-    KBDLLHOOKSTRUCT, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_NCLBUTTONDOWN, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WNDCLASSW,
+    DispatchMessageW, GetForegroundWindow, GetMessageW, HTCAPTION, HWND_MESSAGE, HWND_NOTOPMOST,
+    HWND_TOPMOST, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW,
+    SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_NCLBUTTONDOWN, WM_QUIT,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
 };
 
 use crate::config;
@@ -622,44 +625,176 @@ static KEY_DOWN: AtomicBool = AtomicBool::new(false);
 static HOTKEY_VK: AtomicU32 = AtomicU32::new(0);
 static HOTKEY_RIGHT_ALT: AtomicBool = AtomicBool::new(false);
 
+/// フックコールバックから入力処理スレッドへ渡すイベント。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookEvent {
+    Press,
+    Release,
+    Cancel,
+    Shutdown,
+}
+
+/// 入力処理スレッドへの待ち行列。
+///
+/// フックコールバック自身は状態の更新と送信だけを行い、音声再生・状態機械・
+/// ログなどの処理はこのスレッドで行う。UI スレッドがフォント読み込みや描画で
+/// 数百 ms 止まっても、フックは止まらない。
+static EVENTS: OnceLock<Sender<HookEvent>> = OnceLock::new();
+
 /// 設定画面からホットキーを差し替える。フックの再設置は不要。
 pub(crate) fn set_hotkey(hotkey: Hotkey) {
     HOTKEY_VK.store(u32::from(hotkey.vk), Ordering::SeqCst);
     HOTKEY_RIGHT_ALT.store(hotkey.right_alt, Ordering::SeqCst);
 }
 
-/// 設置したキーボードフック。ドロップ時に自動で解除する。
+/// イベントを入力処理スレッドへ渡す。コンシューマーが無いテストでは
+/// 従来どおりフックコールバックのスレッドで直接実行する。
+fn dispatch(event: HookEvent) {
+    if let Some(sender) = EVENTS.get() {
+        // 無制限チャネルなので送信で待たない。処理が遅れてもイベントは失われない。
+        let _ = sender.send(event);
+        return;
+    }
+    if let Some(handler) = HANDLER.get() {
+        fire_event(handler, event);
+    }
+}
+
+fn fire_event(handler: &HookHandler, event: HookEvent) {
+    match event {
+        HookEvent::Press => fire(&handler.on_press),
+        HookEvent::Release => fire(&handler.on_release),
+        HookEvent::Cancel => fire(&handler.on_cancel),
+        HookEvent::Shutdown => {}
+    }
+}
+
+fn event_loop(receiver: Receiver<HookEvent>) {
+    for event in receiver {
+        if event == HookEvent::Shutdown {
+            break;
+        }
+        let Some(handler) = HANDLER.get() else {
+            continue;
+        };
+        fire_event(handler, event);
+    }
+}
+
+/// フック専用スレッド。メッセージループを回し、コールバックを
+/// 入力処理スレッドへ転送するだけ。
+fn hook_thread(init: std::sync::mpsc::SyncSender<Result<u32, String>>) {
+    // このスレッドのメッセージキューを先に作る (`PostThreadMessageW` の前提)。
+    let mut message: MSG = unsafe { std::mem::zeroed() };
+    unsafe {
+        PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+    }
+    // SAFETY: フックプロシージャはこのスレッドで実行される。
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), module, 0);
+        if hook.is_null() {
+            let _ = init.send(Err(format!(
+                "キーボード監視を開始できません (error={})",
+                GetLastError()
+            )));
+            return;
+        }
+        if init.send(Ok(GetCurrentThreadId())).is_err() {
+            UnhookWindowsHookEx(hook);
+            return;
+        }
+        while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        UnhookWindowsHookEx(hook);
+    }
+}
+
+/// 設置したキーボードフック。ドロップ時にフックと入力処理を停止する。
 pub(crate) struct HookGuard {
-    hook: HHOOK,
+    hook_thread_id: u32,
+    hook_thread: Option<JoinHandle<()>>,
+    event_thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for HookGuard {
     fn drop(&mut self) {
+        if let Some(sender) = EVENTS.get() {
+            let _ = sender.send(HookEvent::Shutdown);
+        }
+        // SAFETY: hook_thread_id はフック専用スレッドのもの。
         unsafe {
-            UnhookWindowsHookEx(self.hook);
+            PostThreadMessageW(self.hook_thread_id, WM_QUIT, 0, 0);
+        }
+        if let Some(thread) = self.hook_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.event_thread.take() {
+            let _ = thread.join();
         }
     }
 }
 
-/// 低レベルキーボードフックを設置する。
+/// 低レベルキーボードフックを専用スレッドで設置する。
 ///
-/// フックコールバックはこの関数を呼んだスレッドで実行されるため、
-/// 呼び出し後に [`run_message_loop`] を回す必要がある。
+/// フックコールバックは OS から 300ms 程度で処理を返すことを要求される。
+/// UI スレッドに同居させると、ライブプレビューの初回フォント読み込みなどで
+/// コールバックが遅れ、キー入力が OS 側で打ち切られる。そのためフックは
+/// 専用スレッドで動かし、実際の処理はさらに別スレッドへ渡す。
 pub(crate) fn install(handler: HookHandler) -> Result<HookGuard, String> {
     set_hotkey(handler.hotkey);
     if HANDLER.set(handler).is_err() {
         return Err("キーボードフックは既に設定されています".to_string());
     }
-    unsafe {
-        let module = GetModuleHandleW(std::ptr::null());
-        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), module, 0);
-        if hook.is_null() {
-            return Err(format!(
-                "キーボード監視を開始できません (error={})",
-                GetLastError()
-            ));
+
+    let (event_sender, event_receiver) = channel();
+    if EVENTS.set(event_sender).is_err() {
+        return Err("キーボードフックは既に設定されています".to_string());
+    }
+    let event_thread = std::thread::Builder::new()
+        .name("BAREVoiceJP-input".to_string())
+        .spawn(move || event_loop(event_receiver))
+        .map_err(|exc| format!("入力処理スレッドを開始できません: {exc}"))?;
+
+    let (init_sender, init_receiver) = sync_channel(1);
+    let hook_thread = match std::thread::Builder::new()
+        .name("BAREVoiceJP-hook".to_string())
+        .spawn(move || hook_thread(init_sender))
+    {
+        Ok(thread) => thread,
+        Err(exc) => {
+            if let Some(sender) = EVENTS.get() {
+                let _ = sender.send(HookEvent::Shutdown);
+            }
+            let _ = event_thread.join();
+            return Err(format!("キーボードフック用スレッドを開始できません: {exc}"));
         }
-        Ok(HookGuard { hook })
+    };
+
+    match init_receiver.recv() {
+        Ok(Ok(hook_thread_id)) => Ok(HookGuard {
+            hook_thread_id,
+            hook_thread: Some(hook_thread),
+            event_thread: Some(event_thread),
+        }),
+        Ok(Err(exc)) => {
+            let _ = hook_thread.join();
+            if let Some(sender) = EVENTS.get() {
+                let _ = sender.send(HookEvent::Shutdown);
+            }
+            let _ = event_thread.join();
+            Err(exc)
+        }
+        Err(_) => {
+            let _ = hook_thread.join();
+            if let Some(sender) = EVENTS.get() {
+                let _ = sender.send(HookEvent::Shutdown);
+            }
+            let _ = event_thread.join();
+            Err("キーボードフック用スレッドが応答しません".to_string())
+        }
     }
 }
 
@@ -704,14 +839,14 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: usize, lparam: isize) -> 
     let hotkey_vk = HOTKEY_VK.load(Ordering::SeqCst) as u16;
     let hotkey_right_alt = HOTKEY_RIGHT_ALT.load(Ordering::SeqCst);
 
-    // 右 Alt: OS へ伝播させず、アプリの押下/離下処理だけを呼ぶ。
+    // 右 Alt: OS へ伝播させず、アプリの押下/離下処理だけをキューへ渡す。
     if hotkey_right_alt && is_right_alt(vk, keyboard.flags) {
         if down {
             if !ALT_DOWN.swap(true, Ordering::SeqCst) {
-                fire(&handler.on_press);
+                dispatch(HookEvent::Press);
             }
         } else if up && ALT_DOWN.swap(false, Ordering::SeqCst) {
-            fire(&handler.on_release);
+            dispatch(HookEvent::Release);
         }
         return 1;
     }
@@ -720,15 +855,15 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: usize, lparam: isize) -> 
     if vk == hotkey_vk {
         if down {
             if !KEY_DOWN.swap(true, Ordering::SeqCst) {
-                fire(&handler.on_press);
+                dispatch(HookEvent::Press);
             }
         } else if up && KEY_DOWN.swap(false, Ordering::SeqCst) {
-            fire(&handler.on_release);
+            dispatch(HookEvent::Release);
         }
     }
 
     if vk == handler.cancel_vk && down {
-        fire(&handler.on_cancel);
+        dispatch(HookEvent::Cancel);
     }
 
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }

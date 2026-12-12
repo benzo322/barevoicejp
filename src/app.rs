@@ -109,6 +109,11 @@ pub(crate) struct Shared {
     engine_building: AtomicBool,
     engine_error: Mutex<Option<String>>,
     visual: Arc<AtomicU8>,
+    /// 入力処理 (押下・離下・2回押し待ち) を直列化する。
+    ///
+    /// フックは専用スレッドで動くため、UI ティックの `poll_hybrid` と
+    /// 入力イベントが同時に状態機械を触らないようにする。
+    input: Mutex<()>,
     hybrid: Mutex<HybridState>,
     pending_tap: Mutex<Option<PendingTap>>,
     /// 累積文字数・発話回数。本文は保持しない。
@@ -177,6 +182,7 @@ impl Shared {
             engine_building: AtomicBool::new(false),
             engine_error: Mutex::new(engine_error),
             visual: Arc::new(AtomicU8::new(VisualState::Idle as u8)),
+            input: Mutex::new(()),
             hybrid: Mutex::new(HybridState::default()),
             pending_tap: Mutex::new(None),
             stats: Mutex::new(Stats::load(Path::new(stats::STATS_PATH))),
@@ -406,6 +412,11 @@ impl Shared {
     /// ホットキー押下。辞書の更新をワーカーへ通知し、長押し/2回押しを
     /// 判定して録音を始める。
     fn on_press(&self) {
+        let _input = lock(&self.input);
+        self.on_press_locked();
+    }
+
+    fn on_press_locked(&self) {
         // ファイル I/O はフックコールバック内で行わない。ここでは
         // ワーカーへ通知するだけで、読み込みは別スレッドが担う。
         self.request_dictionary_check();
@@ -454,6 +465,7 @@ impl Shared {
 
     /// ホットキー離下。長押しなら録音を確定し、短押しなら2回押し待ちへ入る。
     fn on_release(&self) {
+        let _input = lock(&self.input);
         let now = Instant::now();
         let config = self.snapshot();
         let position = lock(&self.ring).position();
@@ -485,6 +497,7 @@ impl Shared {
 
     /// 2回押し待ちの期限を確認する。UI の 50ms ティックから呼ぶ。
     pub(crate) fn poll_hybrid(&self) {
+        let _input = lock(&self.input);
         self.poll_hybrid_at(Instant::now());
     }
 
@@ -562,6 +575,7 @@ impl Shared {
 
     /// Esc。トグル録音は確定し、長押し中なら破棄する。
     fn on_cancel(&self) {
+        let _input = lock(&self.input);
         let now = Instant::now();
         let config = self.snapshot();
         let toggle = lock(&self.hybrid).toggle_active();

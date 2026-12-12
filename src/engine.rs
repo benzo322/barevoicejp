@@ -9,6 +9,19 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{self, Config};
 
+/// 1 回の推論に渡す音声の最大長 (秒)。
+///
+/// ReazonSpeech (Zipformer) は約 30 秒までしか学習しておらず、20 秒を
+/// 超えると末尾の語が欠け始める。境界の取りこぼしを抑えるため 15 秒で
+/// 区切り、長い発話は分割して推論する。
+const MAX_CHUNK_SECONDS: f32 = 15.0;
+/// 分割位置を探す範囲 (秒)。上限の直前だけを走査する。
+const SPLIT_SEARCH_SECONDS: f32 = 2.0;
+/// 分割位置を探すフレーム長 (秒)。
+const SPLIT_FRAME_SECONDS: f32 = 0.02;
+/// 1 チャンクの最小長 (秒)。短すぎる断片を作らない。
+const MIN_CHUNK_SECONDS: f32 = 5.0;
+
 // ---------------------------------------------------------------------------
 // C-API 構造体 (フィールド順は c-api.h と完全に一致させる)
 // ---------------------------------------------------------------------------
@@ -340,7 +353,41 @@ impl Engine {
     }
 
     /// 16kHz / mono / float32 の波形を文字起こしする。
+    ///
+    /// モデルの上限 (約 30 秒) を超える音声は、無音に近い位置で分割して
+    /// 個別に推論し、結果を連結する。分割位置は各チャンク末尾の直前
+    /// [`SPLIT_SEARCH_SECONDS`] 秒から RMS が最小のフレームを選ぶ。
     pub(crate) fn transcribe(&self, samples: &[f32]) -> String {
+        if samples.is_empty() {
+            return String::new();
+        }
+        let sample_rate = self.sample_rate.max(1) as usize;
+        let max_samples = (sample_rate as f32 * MAX_CHUNK_SECONDS) as usize;
+        let min_samples = (sample_rate as f32 * MIN_CHUNK_SECONDS) as usize;
+        // 上限ぎりぎりで切ると数秒の端数チャンクができ、そこで語が落ちる。
+        // 端数が最小長を超える長さになってから分割する。
+        if samples.len() <= max_samples + min_samples {
+            return self.transcribe_once(samples);
+        }
+
+        let mut text = String::new();
+        let mut start = 0;
+        let mut chunks = 0;
+        while start < samples.len() {
+            let end = chunk_end(samples, start, max_samples, sample_rate);
+            append_transcript(&mut text, &self.transcribe_once(&samples[start..end]));
+            start = end;
+            chunks += 1;
+        }
+        crate::debug!(
+            "長い音声を {chunks} 分割して推論 ({:.1} 秒)",
+            samples.len() as f64 / sample_rate as f64
+        );
+        text
+    }
+
+    /// 1 チャンク分の波形を文字起こしする。
+    fn transcribe_once(&self, samples: &[f32]) -> String {
         if samples.is_empty() {
             return String::new();
         }
@@ -525,6 +572,55 @@ impl Engine {
             hotwords_supported,
         }
     }
+}
+
+/// `start` から始まるチャンクの終端を返す。
+///
+/// 残りが [`MAX_CHUNK_SECONDS`] 以下なら末尾まで。超える場合は上限の直前
+/// [`SPLIT_SEARCH_SECONDS`] 秒から RMS 最小のフレームを探し、その中央で切る。
+/// 静かな場所が無ければ上限で切る。
+fn chunk_end(samples: &[f32], start: usize, max_samples: usize, sample_rate: usize) -> usize {
+    let limit = (start + max_samples).min(samples.len());
+    if limit >= samples.len() {
+        return samples.len();
+    }
+
+    let search = (sample_rate as f32 * SPLIT_SEARCH_SECONDS) as usize;
+    let min_chunk = (sample_rate as f32 * MIN_CHUNK_SECONDS) as usize;
+    let frame = ((sample_rate as f32 * SPLIT_FRAME_SECONDS) as usize).max(1);
+    let from = start + max_samples.saturating_sub(search).max(min_chunk);
+
+    let mut best = limit;
+    let mut best_rms = f32::MAX;
+    let mut pos = from;
+    while pos + frame <= limit {
+        let energy = samples[pos..pos + frame]
+            .iter()
+            .map(|sample| sample * sample)
+            .sum::<f32>();
+        let rms = (energy / frame as f32).sqrt();
+        if rms < best_rms {
+            best_rms = rms;
+            best = pos + frame / 2;
+        }
+        pos += frame;
+    }
+    best.max(start + min_chunk).min(limit)
+}
+
+/// チャンクの認識結果を連結する。
+///
+/// 英語の単語境界を壊さないよう空白を挟む。日本語同士の空白は後段の
+/// `TextFormatter` が取り除く。
+fn append_transcript(out: &mut String, part: &str) {
+    let part = part.trim();
+    if part.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(part);
 }
 
 // ---------------------------------------------------------------------------
@@ -883,6 +979,34 @@ mod tests {
         assert_eq!(offset_of!(SherpaOnnxOfflineModelConfig, whisper), 40);
         assert_eq!(offset_of!(SherpaOnnxOfflineModelConfig, sense_voice), 152);
         assert_eq!(offset_of!(SherpaOnnxOfflineModelConfig, qwen3_asr), 408);
+    }
+
+    #[test]
+    fn long_audio_splits_at_quiet_frame() {
+        let rate = 16_000;
+        let max = rate * 15;
+        // 13.0〜13.2 秒だけ無音にした 40 秒の音声。
+        let mut samples = vec![0.1f32; rate * 40];
+        let gap = rate * 13;
+        samples[gap..gap + rate / 5].fill(0.0);
+
+        let end = chunk_end(&samples, 0, max, rate);
+        assert!((gap..gap + rate / 5).contains(&end), "end={end}");
+        assert!(end <= max);
+
+        let next = chunk_end(&samples, end, max, rate);
+        assert!(next > end);
+        assert!(next - end <= max);
+        assert!(next <= samples.len());
+    }
+
+    #[test]
+    fn transcript_chunks_join_with_a_space() {
+        let mut text = String::new();
+        append_transcript(&mut text, " こんにちは ");
+        append_transcript(&mut text, "");
+        append_transcript(&mut text, "world");
+        assert_eq!(text, "こんにちは world");
     }
 
     #[test]

@@ -454,7 +454,7 @@ impl Default for Config {
             tail_grace_ms: 80,
             min_duration_ms: 200,
             repeat_guard_ms: 250,
-            ring_seconds: 60.0,
+            ring_seconds: 180.0,
             device: None,
 
             autostart: false,
