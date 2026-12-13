@@ -626,7 +626,29 @@ fn installed_at(dir: &Path, id: &str) -> bool {
                 && has("joiner", ".onnx")
                 && names.iter().any(|name| name == "tokens.txt")
         }
+        // Parakeet (NeMo CTC) は単一の `model.int8.onnx` + `tokens.txt` 構成で、
+        // encoder / decoder に分かれていない。ここを汎用判定に落とすと、
+        // 展開が正常に終わっても「不完全」扱いになり再ダウンロードを繰り返す。
+        "parakeet-ja" => {
+            names
+                .iter()
+                .any(|name| matches!(name.as_str(), "model.int8.onnx" | "model.onnx"))
+                && names.iter().any(|name| name == "tokens.txt")
+        }
         _ => has("encoder", ".onnx") && has("decoder", ".onnx") && has("tokens", ".txt"),
+    }
+}
+
+/// モデルとして必要なファイル構成の説明。失敗時のメッセージに使う。
+fn required_files_hint(id: &str) -> &'static str {
+    match id {
+        "sensevoice" => "model.int8.onnx (または model.onnx / model.fp16.onnx) と tokens.txt",
+        "reazonspeech" => "encoder / decoder / joiner の .onnx と tokens.txt",
+        "haas-ja-v1.0" => {
+            "encoder.quantized.onnx, encoder.data, decoder.onnx, joiner.onnx, tokens.txt"
+        }
+        "parakeet-ja" => "model.int8.onnx (または model.onnx) と tokens.txt",
+        _ => ".onnx モデルと tokens.txt",
     }
 }
 
@@ -814,6 +836,28 @@ fn run_download_with_cache(
         if let Err(remove) = fs::remove_file(&archive) {
             crate::debug!("壊れたアーカイブを削除できません: {remove}");
         }
+        return;
+    }
+    if !installed_at(dest, id) {
+        // 展開自体は成功したが実体が揃わない = 配布物のレイアウトが想定と違う。
+        // ここで「完了」にすると UI は「不完全」とだけ表示し原因が分からなく
+        // なるため、不足している構成を添えて失敗として扱う。
+        if let Err(exc) = fs::remove_dir_all(dest) {
+            crate::debug!("不完全な展開結果を削除できません: {exc}");
+        }
+        if let Err(exc) = fs::remove_file(&archive) {
+            crate::debug!("想定外のアーカイブを削除できません: {exc}");
+        }
+        fail(
+            id,
+            format!(
+                "アーカイブは展開できましたが、モデルの実体が揃っていません: {}\n\
+                 必要なファイル: {}\n\
+                 配布元のアーカイブ内容が想定と異なります。",
+                dest.display(),
+                required_files_hint(id)
+            ),
+        );
         return;
     }
     let total = installed_bytes(dest);
@@ -1296,6 +1340,25 @@ mod tests {
         format!("{:x}", hasher.finalize())
     }
 
+    /// テスト用の tar.bz2 を作る。
+    fn write_tar_bz2(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).expect("archive");
+        let encoder = bzip2::write::BzEncoder::new(file, bzip2::Compression::best());
+        let mut builder = tar::Builder::new(encoder);
+        for (name, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_mtime(0);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, *name, *data)
+                .expect("tar entry");
+        }
+        let encoder = builder.into_inner().expect("tar");
+        encoder.finish().expect("bzip2");
+    }
+
     #[test]
     fn parses_http_and_unc_sources() {
         assert_eq!(
@@ -1536,24 +1599,15 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  models/other.t
         let archive_name = "test-model.tar.bz2";
         let archive = source_dir.join(archive_name);
 
-        let file = File::create(&archive).expect("archive");
-        let encoder = bzip2::write::BzEncoder::new(file, bzip2::Compression::best());
-        let mut builder = tar::Builder::new(encoder);
-        for (name, data) in [
-            ("test-model/model.int8.onnx", b"model".as_slice()),
-            ("test-model/tokens.txt", b"tokens".as_slice()),
-        ] {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(data.len() as u64);
-            header.set_mode(0o644);
-            header.set_mtime(0);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, name, data)
-                .expect("tar entry");
-        }
-        let encoder = builder.into_inner().expect("tar");
-        encoder.finish().expect("bzip2");
+        write_tar_bz2(
+            &archive,
+            &[
+                ("test-model/model.int8.onnx", b"model"),
+                ("test-model/encoder.onnx", b"encoder"),
+                ("test-model/decoder.onnx", b"decoder"),
+                ("test-model/tokens.txt", b"tokens"),
+            ],
+        );
 
         let bytes = fs::read(&archive).expect("archive bytes");
         fs::write(
@@ -1589,6 +1643,83 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  models/other.t
         assert_eq!(state.phase, Phase::Done);
         assert!(state.error.is_none(), "{:?}", state.error);
         assert!(!cache_dir.join(archive_name).exists());
+
+        fs::remove_dir_all(dir).expect("後片付け");
+    }
+
+    #[test]
+    fn recognizes_nemo_ctc_parakeet_layout() {
+        let dir = temp_dir("parakeet-installed");
+        fs::write(dir.join("model.int8.onnx"), b"").expect("int8 モデル");
+        fs::write(dir.join("tokens.txt"), b"").expect("tokens");
+        assert!(
+            installed_at(&dir, "parakeet-ja"),
+            "Parakeet は model.int8.onnx + tokens.txt でインストール済みと判定すること"
+        );
+
+        // tokens が欠けると不完全。
+        fs::remove_file(dir.join("tokens.txt")).expect("tokens 削除");
+        assert!(!installed_at(&dir, "parakeet-ja"));
+        fs::write(dir.join("tokens.txt"), b"").expect("tokens");
+
+        // fp32 の model.onnx でもインストール済み。
+        fs::remove_file(dir.join("model.int8.onnx")).expect("int8 削除");
+        fs::write(dir.join("model.onnx"), b"").expect("model");
+        assert!(installed_at(&dir, "parakeet-ja"));
+        fs::remove_dir_all(dir).expect("後片付け");
+    }
+
+    #[test]
+    fn reports_unexpected_archive_layout() {
+        let dir = temp_dir("run-bad-layout");
+        let source_dir = dir.join("source");
+        let cache_dir = dir.join("cache");
+        let dest = dir.join("installed");
+        fs::create_dir_all(&source_dir).expect("source");
+        fs::create_dir_all(&cache_dir).expect("cache");
+        let archive_name = "bad-model.tar.bz2";
+        let archive = source_dir.join(archive_name);
+        // モデルの実体が入っていないアーカイブ。
+        write_tar_bz2(&archive, &[("bad-model/README.md", b"docs")]);
+
+        let bytes = fs::read(&archive).expect("archive bytes");
+        fs::write(
+            source_dir.join(MANIFEST_FILE),
+            format!("{}  {archive_name}\n", sha256_hex(&bytes)),
+        )
+        .expect("manifest");
+        let spec = ModelSpec {
+            id: "test-model-bad-layout",
+            name: "Test",
+            subtitle: "",
+            package: Package::Archive(RemoteFile {
+                name: archive_name,
+                size: bytes.len() as u64,
+                sha256: "",
+            }),
+            size_label: "",
+            speed: 1,
+            accuracy: 1,
+            recommended: false,
+        };
+        run_download_with_cache(
+            spec.id,
+            &spec,
+            &dest,
+            &source_dir.to_string_lossy(),
+            &cache_dir,
+        );
+
+        let state = download_state(spec.id);
+        assert_eq!(state.phase, Phase::Failed, "{:?}", state.error);
+        let error = state.error.expect("エラー内容");
+        assert!(error.contains("揃っていません"), "{error}");
+        assert!(error.contains("必要なファイル"), "{error}");
+        assert!(!dest.exists(), "不完全な展開結果は残さない");
+        assert!(
+            !cache_dir.join(archive_name).exists(),
+            "アーカイブは破棄する"
+        );
 
         fs::remove_dir_all(dir).expect("後片付け");
     }

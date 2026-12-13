@@ -536,19 +536,20 @@
           <div class="head-row">
             <div>
               <h1>辞書</h1>
-              <p>聞き取った読みを、正式な表記へ置き換えます。保存すると次の発話から効きます。</p>
+              <p>単語を登録すると、聞き取りの揺れを吸収して正式な表記へ置き換えます。保存すると次の発話から効きます。</p>
             </div>
             <span class="status-badge" id="wordCount">0 語</span>
           </div>
         </div>
         <div class="card">
           <form class="word-form" id="wordForm" autocomplete="off">
-            <input class="input" id="wordTarget" placeholder="正式表記（例: TypeScript）" required>
-            <input class="input" id="wordReading" placeholder="読み（例: たいぷすくりぷと）" required>
+            <input class="input" id="wordTarget" placeholder="単語（例: TypeScript）" required>
+            <input class="input" id="wordReading" placeholder="読み（任意・例: たいぷすくりぷと）">
             <button class="btn primary" type="submit">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>追加
             </button>
           </form>
+          <p class="sub" style="margin:8px 2px 0">単語だけで登録できます。読みは自動で推定します（漢字は Windows IME）。うまく置き換わらない場合だけ読みを入力してください。</p>
           <div class="word-list" id="wordList"></div>
           <div class="link-row">
             <a class="link" id="openWords" href="#">

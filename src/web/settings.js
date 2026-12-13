@@ -10,6 +10,11 @@ let hotkeyCapture = false;
 let lastModels = "";
 let lastWords = "";
 let lastHistory = "";
+// 読みの自動補完。手動編集後は上書きしない。
+let readingTouched = false;
+let lastAutoReading = "";
+let readingRequestId = 0;
+let readingTimer = 0;
 let level = 0;
 let tab = "control";
 
@@ -188,7 +193,7 @@ function renderModels() {
            <div class="progress-note"><span>${download.phase === "extracting" ? "アーカイブを展開しています" : download.phase === "verifying" ? "SHA-256 を検証しています" : "ダウンロード中"}</span><span>${Math.round(percent)}%</span></div>`
         : "";
       const failed = download.phase === "failed" && download.error
-        ? `<div class="progress-note" style="color:#be123c"><span>${esc(download.error)}</span></div>`
+        ? `<div class="progress-note" style="color:#be123c"><span style="white-space:pre-line;word-break:break-word">${esc(download.error)}</span></div>`
         : "";
       return `
         <article class="card model-card ${selected ? "selected" : ""}" data-model="${esc(model.id)}">
@@ -267,6 +272,42 @@ function renderDevices() {
 }
 
 // 単語辞書の一覧を描画する。
+// 単語欄の入力から Rust 側の読み推論を依頼する。
+function requestReadingPreview() {
+  const target = $("#wordTarget").value.trim();
+  clearTimeout(readingTimer);
+  // 自動補完中なら、古い単語の読みを残さず即座に消す。
+  if (!readingTouched && $("#wordReading").value !== "") {
+    $("#wordReading").value = "";
+    lastAutoReading = "";
+  }
+  if (!target) {
+    readingRequestId += 1;
+    if (!readingTouched) {
+      $("#wordReading").value = "";
+      lastAutoReading = "";
+    }
+    ipc({ cmd: "preview_reading", target: "", id: readingRequestId });
+    return;
+  }
+  readingTimer = setTimeout(() => {
+    readingRequestId += 1;
+    ipc({ cmd: "preview_reading", target, id: readingRequestId });
+  }, 140);
+}
+
+// Rust から返った読みを、手動編集されていない場合だけ反映する。
+function renderReadingPreview() {
+  if (!state) return;
+  const preview = state.readingPreview;
+  if (!preview || preview.id !== readingRequestId) return;
+  if (preview.target !== $("#wordTarget").value.trim()) return;
+  if (readingTouched) return;
+  const field = $("#wordReading");
+  if (field.value !== preview.reading) field.value = preview.reading;
+  lastAutoReading = preview.reading;
+}
+
 function renderWords() {
   if (!state) return;
   const words = state.words || [];
@@ -281,7 +322,7 @@ function renderWords() {
   $("#wordList").innerHTML = words.map(word => `
     <div class="word-row">
       <span class="word-target">${esc(word.target)}</span>
-      <span class="word-reading">${esc(word.reading || "—")}</span>
+      <span class="word-reading">${esc(word.reading || "自動")}</span>
       <button class="word-del" data-target="${esc(word.target)}" data-reading="${esc(word.reading || "")}" aria-label="削除">${icon("close")}</button>
     </div>`).join("");
 }
@@ -425,6 +466,7 @@ function render() {
   renderHistory();
   renderDevices();
   renderWords();
+  renderReadingPreview();
   renderUpdate();
   if (state.notice && state.notice.id !== lastNotice) {
     lastNotice = state.notice.id;
@@ -597,15 +639,26 @@ $("#deviceSelect").addEventListener("change", event => {
   save({ device: value === "" ? null : value });
 });
 
+$("#wordTarget").addEventListener("input", () => requestReadingPreview());
+$("#wordReading").addEventListener("input", () => {
+  const value = $("#wordReading").value.trim();
+  const automatic = value === "" || value === lastAutoReading;
+  readingTouched = !automatic;
+  if (automatic) requestReadingPreview();
+});
+
 $("#wordForm").addEventListener("submit", event => {
   event.preventDefault();
   const target = $("#wordTarget").value.trim();
   const reading = $("#wordReading").value.trim();
-  if (!target || !reading) return;
+  if (!target) return;
   ipc({ cmd: "add_word", target, reading });
   $("#wordTarget").value = "";
   $("#wordReading").value = "";
+  readingTouched = false;
+  lastAutoReading = "";
   $("#wordTarget").focus();
+  requestReadingPreview();
 });
 
 $("#wordList").addEventListener("click", event => {

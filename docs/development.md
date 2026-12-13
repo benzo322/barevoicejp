@@ -81,6 +81,7 @@ src/
   models.rs     モデル定義とダウンロード (tar.bz2 展開 / 直接ファイル配置)
   update.rs     セルフアップデート (GitHub Releases / ZIP / 差し替え)
   audio.rs      録音 (cpal)、リングバッファ
+  ime.rs        Windows IME (IFELanguage) による漢字の読み取得
   text.rs       テキスト整形と辞書 (words / replacements / hotwords)
   app.rs        録音 → 推論 → 貼り付けのパイプライン
   state.rs      状態管理 (長押しと2回押しの判定)

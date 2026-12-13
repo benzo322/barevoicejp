@@ -421,7 +421,7 @@ pub(crate) struct Config {
     // --- テキスト整形 ---
     pub(crate) remove_tags: bool,
     pub(crate) remove_ja_spaces: bool,
-    /// ファジーマッチを有効にする (既定 OFF)。
+    /// 表記揺れ・聞き取り違いを辞書の読みへ寄せる (既定 ON)。
     pub(crate) fuzzy: bool,
     /// words.txt のファジーマッチしきい値 (%)。
     pub(crate) fuzzy_threshold: f64,
@@ -475,7 +475,7 @@ impl Default for Config {
 
             remove_tags: true,
             remove_ja_spaces: true,
-            fuzzy: false,
+            fuzzy: true,
             fuzzy_threshold: 80.0,
             replacements: default_replacements(),
         }
@@ -705,6 +705,8 @@ pub(crate) struct Cli {
     preview_log_text: bool,
     /// ファジーマッチを有効にする。
     pub(crate) fuzzy: bool,
+    /// ファジーマッチを無効にする (完全一致のみ)。
+    pub(crate) no_fuzzy: bool,
     /// 入力デバイス一覧を表示して終了する。
     pub(crate) list_devices: bool,
     /// テキスト整形の評価ケース JSON。
@@ -750,7 +752,8 @@ SenseVoice / ReazonSpeech / Haas-ja を使う Push-to-Talk 音声入力 (Windows
                              (SenseVoice / ReazonSpeech 限定、既定: OFF)
   --preview-log-text         ライブプレビューの本文をデバッグログへ出す
                              (既定: OFF。--debug と併用。認識本文がログに残る)
-  --fuzzy                    あいまい一致を有効化 (既定: OFF、完全一致のみ)
+  --fuzzy                    あいまい一致を有効化 (既定: ON)
+  --no-fuzzy                 あいまい一致を無効化 (完全一致のみ)
   --list-devices             入力デバイス一覧を表示して終了
   --eval FILE                テキスト整形の評価ケース JSON を実行して終了
                              音声キャプチャと ASR は初期化しない
@@ -873,6 +876,7 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli,
             "--no-live-preview" => cli.live_preview = Some(false),
             "--preview-log-text" => cli.preview_log_text = true,
             "--fuzzy" => cli.fuzzy = true,
+            "--no-fuzzy" => cli.no_fuzzy = true,
             "--list-devices" => cli.list_devices = true,
             "--eval" => cli.eval = Some(PathBuf::from(take_value("--eval")?)),
             "--sweep" => cli.sweep = true,
@@ -943,7 +947,9 @@ impl Config {
         if cli.preview_log_text {
             self.preview_log_text = true;
         }
-        if cli.fuzzy {
+        if cli.no_fuzzy {
+            self.fuzzy = false;
+        } else if cli.fuzzy {
             self.fuzzy = true;
         }
         self.model_dir_override = cli.model_dir.clone();
@@ -1008,11 +1014,14 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_is_off_by_default_and_enabled_by_flag() {
+    fn fuzzy_is_on_by_default_and_can_be_disabled() {
         let mut config = Config::default();
-        assert!(!config.fuzzy);
+        assert!(config.fuzzy);
 
         config.apply_cli(&parse_args(Vec::<String>::new()).expect("空の引数"));
+        assert!(config.fuzzy);
+
+        config.apply_cli(&parse_args(["--no-fuzzy".to_string()]).expect("--no-fuzzy"));
         assert!(!config.fuzzy);
 
         config.apply_cli(&parse_args(["--fuzzy".to_string()]).expect("--fuzzy"));

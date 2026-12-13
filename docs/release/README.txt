@@ -67,7 +67,7 @@ BAREVoiceJP.exe を直接実行します。
 設定画面では次の項目を変更できます。
 
   - 入力        : ホットキー、入力デバイス、フローティングバー、
-                  ライブプレビュー
+                  ライブプレビュー、2パス認識
   - モデル      : モデルの選択・ダウンロード・削除
   - 辞書        : words.txt / replacements.json の編集
   - 履歴        : 直近 10 件の認識結果のコピー・全件クリア
@@ -75,7 +75,9 @@ BAREVoiceJP.exe を直接実行します。
   - 一般        : 自動起動、保存場所、アップデート
   - 情報        : 使い方と技術スタック
 
-words.txt と replacements.json は保存すると次回の発話から反映されます。
+words.txt は1行に1語書くだけで登録できます（読みは任意。未入力なら
+自動推定します）。words.txt と replacements.json は保存すると次回の
+発話から反映されます。
 hotwords.txt は現行エンジンでは認識に反映されません。
 
 貼り付けは Ctrl+V 固定です。貼り付け先が Ctrl+V を受け付けない場合は、
@@ -146,7 +148,7 @@ PowerShell の場合:
     config.toml               設定（初回起動後に自動生成）
     stats.json                累積実績（文字数と貼り付け回数のみ）
     history.json              認識履歴（直近 10 件、本文を含む）
-    words.txt                 辞書（正式表記 : 代表読み）
+    words.txt                 辞書（1行1語。読みは任意）
     replacements.json         完全一致置換
     hotwords.txt              ホットワード（現行エンジンは未対応）
     models\                   ダウンロードしたモデル

@@ -16,12 +16,13 @@ use crate::text::{self, TextFormatter, WordEntry};
 /// スイープで比較するファジーしきい値 (%)。
 const SWEEP_THRESHOLDS: [f64; 4] = [70.0, 75.0, 80.0, 85.0];
 
-/// 完全一致モードでのみ評価するケースのカテゴリ。
-///
-/// ファジー一致は「似た語を置換する」機能なので、一般語が別の製品名へ
-/// 寄せられることがある (例: 「コンピューター」→ Composer)。このカテゴリは
-/// ファジー有効時の評価対象から外す。
-const EXACT_ONLY_CATEGORY: &str = "exact_guard";
+// exact_guard はファジー有効時にも評価する。一般語が製品名へ
+// 寄せられないことを、辞書側の保護リストとあわせて確認する。
+
+/// ファジー一致が必要なカテゴリか。
+fn is_fuzzy_case(category: &str) -> bool {
+    matches!(category, "fuzzy_variant" | "real_asr")
+}
 
 /// 評価対象の 1 ケース。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,21 +100,21 @@ pub(crate) fn run(path: &Path, sweep: bool, config: &Config) -> i32 {
         .cloned()
         .collect();
 
-    // ファジー無効時は fuzzy_variant、有効時は完全一致専用のケースを外す。
+    // ファジー無効時だけ fuzzy_variant / real_asr を外す。完全一致専用
+    // ケースはファジー有効時にも書き換えないことを確認する。
     // --sweep はしきい値比較のためファジーを強制する。
     let fuzzy = config.fuzzy || sweep;
-    let skip_category = if fuzzy {
-        EXACT_ONLY_CATEGORY
+    let skipped = if fuzzy {
+        0
     } else {
-        "fuzzy_variant"
+        cases
+            .iter()
+            .filter(|case| is_fuzzy_case(&case.category))
+            .count()
     };
-    let skipped = cases
-        .iter()
-        .filter(|case| case.category == skip_category)
-        .count();
     let cases: Vec<EvalCase> = cases
         .into_iter()
-        .filter(|case| case.category != skip_category)
+        .filter(|case| fuzzy || !is_fuzzy_case(&case.category))
         .collect();
 
     let formatter = build_formatter(config, &replacements, &words, config.fuzzy_threshold, fuzzy);
@@ -122,11 +123,7 @@ pub(crate) fn run(path: &Path, sweep: bool, config: &Config) -> i32 {
     println!("=== テキスト整形 評価 ===");
     println!("ケース: {}", path.display());
     if skipped > 0 {
-        if fuzzy {
-            println!("スキップ: {EXACT_ONLY_CATEGORY} {skipped} 件 (完全一致専用)");
-        } else {
-            println!("スキップ: fuzzy_variant {skipped} 件 (--fuzzy で有効)");
-        }
+        println!("スキップ: ファジー対象 {skipped} 件 (--fuzzy で有効)");
     }
     print_report(config.fuzzy_threshold, &outcomes);
 
@@ -441,14 +438,9 @@ mod tests {
             config.fuzzy_threshold,
             fuzzy,
         );
-        let skip_category = if fuzzy {
-            EXACT_ONLY_CATEGORY
-        } else {
-            "fuzzy_variant"
-        };
         evaluate(&cases, &formatter)
             .into_iter()
-            .filter(|outcome| outcome.case.category != skip_category)
+            .filter(|outcome| fuzzy || !is_fuzzy_case(&outcome.case.category))
             .filter(|outcome| !outcome.pass)
             .collect()
     }

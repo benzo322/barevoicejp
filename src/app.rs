@@ -92,6 +92,14 @@ impl FileMtimes {
     }
 }
 
+/// 設定画面の「読み」自動補完の結果。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReadingPreview {
+    pub(crate) target: String,
+    pub(crate) reading: String,
+    pub(crate) id: u64,
+}
+
 /// フックコールバックとワーカーが共有する状態。
 ///
 /// `Mutex` はどれも短時間だけ保持し、推論中にキー入力を止めない。
@@ -108,6 +116,8 @@ pub(crate) struct Shared {
     engine_ready: AtomicBool,
     engine_building: AtomicBool,
     engine_error: Mutex<Option<String>>,
+    /// 設定画面の読み自動補完の直近結果。
+    reading_preview: Mutex<Option<ReadingPreview>>,
     visual: Arc<AtomicU8>,
     /// 入力処理 (押下・離下・2回押し待ち) を直列化する。
     ///
@@ -181,6 +191,7 @@ impl Shared {
             engine_ready: AtomicBool::new(engine_ready),
             engine_building: AtomicBool::new(false),
             engine_error: Mutex::new(engine_error),
+            reading_preview: Mutex::new(None),
             visual: Arc::new(AtomicU8::new(VisualState::Idle as u8)),
             input: Mutex::new(()),
             hybrid: Mutex::new(HybridState::default()),
@@ -265,6 +276,30 @@ impl Shared {
             self.engine_building.load(Ordering::SeqCst),
             lock(&self.engine_error).clone(),
         )
+    }
+
+    /// 設定画面の「読み」欄へ返す読みを推論する。
+    pub(crate) fn infer_reading(&self, target: &str) -> String {
+        let dicts = lock(&self.dicts);
+        text::infer_reading(target, &dicts.words)
+    }
+
+    /// 設定画面の読み自動補完の結果を保存する。
+    pub(crate) fn set_reading_preview(&self, target: &str, reading: &str, id: u64) {
+        *lock(&self.reading_preview) = if target.trim().is_empty() {
+            None
+        } else {
+            Some(ReadingPreview {
+                target: target.trim().to_string(),
+                reading: reading.to_string(),
+                id,
+            })
+        };
+    }
+
+    /// 設定画面の読み自動補完の直近結果。
+    pub(crate) fn reading_preview(&self) -> Option<ReadingPreview> {
+        lock(&self.reading_preview).clone()
     }
 
     /// オーバーレイが参照する表示状態。
@@ -1296,8 +1331,9 @@ fn process(engine: &Engine, shared: &Shared, item: &Utterance) {
     let infer_ms = started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
     let rms = (audio.iter().map(|sample| sample * sample).sum::<f32>() / audio.len() as f32).sqrt();
     info!(
-        "推論時間: {:.1} ms (音声 {:.2} 秒, RMS {:.4})",
+        "推論時間: {:.1} ms (モデル={}, 音声 {:.2} 秒, RMS {:.4})",
         infer_ms,
+        config.model,
         audio.len() as f64 / config.sample_rate as f64,
         rms
     );
@@ -1479,6 +1515,10 @@ mod tests {
     /// 16-bit PCM の WAV を f32 へ変換する。
     fn read_wav(path: &Path) -> Vec<f32> {
         let bytes = std::fs::read(path).unwrap_or_else(|exc| panic!("{}: {exc}", path.display()));
+        read_wav_from_bytes(&bytes)
+    }
+
+    fn read_wav_from_bytes(bytes: &[u8]) -> Vec<f32> {
         assert_eq!(&bytes[0..4], b"RIFF");
         let mut offset = 12;
         while offset + 8 <= bytes.len() {
@@ -1496,6 +1536,6 @@ mod tests {
             }
             offset = start + size + (size & 1);
         }
-        panic!("data チャンクが見つかりません: {}", path.display());
+        panic!("data チャンクが見つかりません");
     }
 }

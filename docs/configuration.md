@@ -51,7 +51,8 @@ BAREVoiceJP [オプション]
 | `--itn` / `--no-itn` | ON | SenseVoice の逆テキスト正規化 |
 | `--live-preview` / `--no-live-preview` | OFF | 発話中の逐次プレビュー（SenseVoice / ReazonSpeech のみ） |
 | `--preview-log-text` | OFF | プレビューの認識本文をデバッグログへ出す。`--debug` と併用。有効にすると本文がログに残る |
-| `--fuzzy` | OFF | 辞書のあいまい一致を有効化 |
+| `--fuzzy` | ON | 辞書のあいまい一致を有効化 |
+| `--no-fuzzy` | — | あいまい一致を無効化（完全一致のみ） |
 | `--list-devices` | — | 入力デバイス一覧を表示して終了 |
 | `--eval FILE` | — | テキスト整形の評価ケースを実行して終了 |
 | `--sweep` | — | `--eval` 時にファジーしきい値 70/75/80/85 を比較 |

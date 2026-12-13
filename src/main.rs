@@ -15,6 +15,7 @@ mod dll;
 mod engine;
 mod eval;
 mod history;
+mod ime;
 mod logging;
 mod models;
 mod overlay;

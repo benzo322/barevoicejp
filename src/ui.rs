@@ -522,6 +522,12 @@ fn handle_ipc(
             notice,
             notice_id,
         ),
+        "preview_reading" => {
+            let target = value.get("target").and_then(Value::as_str).unwrap_or("");
+            let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
+            let reading = app.shared().infer_reading(target);
+            app.shared().set_reading_preview(target, &reading, id);
+        }
         "download_model" => {
             let Some(id) = value.get("id").and_then(Value::as_str) else {
                 return;
@@ -582,7 +588,7 @@ fn handle_ipc(
         },
         "add_word" => {
             let target = value.get("target").and_then(Value::as_str).unwrap_or("");
-            let reading = value.get("reading").and_then(Value::as_str).unwrap_or("");
+            let reading = value.get("reading").and_then(Value::as_str);
             match text::add_word(Path::new(text::WORDS_PATH), target, reading) {
                 Ok(()) => {
                     app.reload_dictionaries();
@@ -777,6 +783,7 @@ fn snapshot(app: &App, settings: &Settings, notice: &Option<Notice>) -> Value {
     let shared = app.shared();
     let config = shared.snapshot();
     let (engine_ready, engine_building, engine_error) = shared.engine_status();
+    let reading_preview = shared.reading_preview();
     let level = f32::from_bits(app.level().load(Ordering::Relaxed));
 
     let model_list = models::SPECS
@@ -872,6 +879,11 @@ fn snapshot(app: &App, settings: &Settings, notice: &Option<Notice>) -> Value {
         "defaultDevice": default_device,
         "devices": devices,
         "words": words,
+        "readingPreview": reading_preview.map(|preview| json!({
+            "target": preview.target,
+            "reading": preview.reading,
+            "id": preview.id,
+        })),
         "level": level,
         "visual": match crate::state::VisualState::from_u8(
             shared.visual_state().load(Ordering::Relaxed)
