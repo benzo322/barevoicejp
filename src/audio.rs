@@ -10,10 +10,115 @@ use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-use crate::config::{AUDIO_SCRATCH_SAMPLES, AUDIO_STREAM_TIMEOUT_MS, Config, MIN_RING_SECONDS};
+use crate::config::{
+    AUDIO_SCRATCH_SAMPLES, AUDIO_STREAM_TIMEOUT_MS, AUTO_CUT_HOLD_MS, AUTO_CUT_LEVEL_PERCENT,
+    Config, MAX_INPUT_GAIN, MIN_INPUT_GAIN, MIN_RING_SECONDS, MS_PER_SECOND,
+};
 
 /// リサンプル時に余分に確保するサンプル数。
 const RESAMPLER_RESERVE_SAMPLES: usize = 2;
+
+// ---------------------------------------------------------------------------
+// 入力処理 (ゲイン・自動カット)
+// ---------------------------------------------------------------------------
+/// 入力ストリームへリアルタイムに反映する音量調整パラメータ。
+pub(crate) struct AudioTuning {
+    input_gain: AtomicU32,
+}
+
+impl AudioTuning {
+    pub(crate) fn new(input_gain: f32) -> Self {
+        let tuning = Self {
+            input_gain: AtomicU32::new(0),
+        };
+        tuning.set(input_gain);
+        tuning
+    }
+
+    /// スライダー操作などから即座に反映する (範囲外はクランプ)。
+    pub(crate) fn set(&self, input_gain: f32) {
+        let gain = if input_gain.is_finite() {
+            input_gain.clamp(MIN_INPUT_GAIN, MAX_INPUT_GAIN)
+        } else {
+            1.0
+        };
+        self.input_gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    fn gain(&self) -> f32 {
+        f32::from_bits(self.input_gain.load(Ordering::Relaxed))
+    }
+}
+
+/// 1 ストリーム分のゲイン・自動カット処理。ホールド時間の状態を保持する。
+struct InputProcessor {
+    sample_rate: u32,
+    hold_remaining: usize,
+}
+
+impl InputProcessor {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate: sample_rate.max(1),
+            hold_remaining: 0,
+        }
+    }
+
+    fn hold_samples(&self) -> usize {
+        (self.sample_rate as u64 * AUTO_CUT_HOLD_MS as u64 / MS_PER_SECOND) as usize
+    }
+
+    /// サンプルへゲインを掛けてクリップし、自動カットを適用する。
+    /// 戻り値は自動カット後の RMS (入力レベル表示用)。
+    fn process(&mut self, samples: &mut [f32], input_gain: f32) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let gain = if input_gain.is_finite() {
+            input_gain.clamp(MIN_INPUT_GAIN, MAX_INPUT_GAIN)
+        } else {
+            1.0
+        };
+        for sample in samples.iter_mut() {
+            *sample = (*sample * gain).clamp(-1.0, 1.0);
+        }
+        let rms = rms_of(samples);
+        let threshold = auto_cut_threshold_rms();
+        if rms >= threshold {
+            self.hold_remaining = self.hold_samples();
+            return rms;
+        }
+        let len = samples.len();
+        if self.hold_remaining >= len {
+            self.hold_remaining -= len;
+            return rms;
+        }
+        if self.hold_remaining > 0 {
+            let keep = self.hold_remaining;
+            self.hold_remaining = 0;
+            samples[keep..].fill(0.0);
+            return rms_of(&samples[..keep]);
+        }
+        samples.fill(0.0);
+        0.0
+    }
+}
+
+/// メーター表示 (%) に対応する RMS しきい値。
+///
+/// UI 側は `sqrt(rms * 9)` を入力レベル (%) として描画するため、
+/// 自動カット閾値も同じ正規化に合わせる。
+fn auto_cut_threshold_rms() -> f32 {
+    let normalized = (AUTO_CUT_LEVEL_PERCENT / 100.0).clamp(0.0, 1.0);
+    (normalized * normalized) / 9.0
+}
+
+fn rms_of(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
+}
 
 // ---------------------------------------------------------------------------
 // リングバッファ
@@ -161,6 +266,7 @@ impl LinearResampler {
 /// ワーカーは [`AudioCapture::ring`] の `Arc` 経由でサンプルを読む。
 pub(crate) struct AudioCapture {
     xruns: Arc<AtomicU64>,
+    tuning: Arc<AudioTuning>,
     /// ストリームを生かしておくためだけに保持する。
     _stream: cpal::Stream,
 }
@@ -213,6 +319,7 @@ impl AudioCapture {
         }
         level.store(0.0f32.to_bits(), Ordering::Relaxed);
         let xruns = Arc::new(AtomicU64::new(0));
+        let tuning = Arc::new(AudioTuning::new(config.input_gain));
 
         let spec = cpal::StreamConfig {
             channels: chosen.channels(),
@@ -233,6 +340,7 @@ impl AudioCapture {
             &ring,
             &level,
             &xruns,
+            &tuning,
         ) {
             Ok(stream) => stream,
             Err(exc) => {
@@ -252,6 +360,7 @@ impl AudioCapture {
                     &ring,
                     &level,
                     &xruns,
+                    &tuning,
                 )
                 .map_err(|exc| {
                         format!(
@@ -275,6 +384,7 @@ impl AudioCapture {
 
         Ok(Self {
             xruns,
+            tuning,
             _stream: stream,
         })
     }
@@ -282,6 +392,11 @@ impl AudioCapture {
     /// ストリームエラー回数。デバッグログ用。
     pub(crate) fn xruns(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.xruns)
+    }
+
+    /// ゲインを再生中のストリームへ即座に反映する。
+    pub(crate) fn set_tuning(&self, input_gain: f32) {
+        self.tuning.set(input_gain);
     }
 }
 
@@ -364,6 +479,7 @@ struct StreamLayout {
 }
 
 /// デバイスのサンプル形式に応じて入力ストリームを構築する。
+#[allow(clippy::too_many_arguments)]
 fn build_for_format(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -372,13 +488,24 @@ fn build_for_format(
     ring: &Arc<Mutex<RingBuffer>>,
     level: &Arc<AtomicU32>,
     xruns: &Arc<AtomicU64>,
+    tuning: &Arc<AudioTuning>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError> {
     match format {
-        cpal::SampleFormat::F32 => build_typed::<f32>(device, config, layout, ring, level, xruns),
-        cpal::SampleFormat::I16 => build_typed::<i16>(device, config, layout, ring, level, xruns),
-        cpal::SampleFormat::U16 => build_typed::<u16>(device, config, layout, ring, level, xruns),
-        cpal::SampleFormat::I32 => build_typed::<i32>(device, config, layout, ring, level, xruns),
-        cpal::SampleFormat::F64 => build_typed::<f64>(device, config, layout, ring, level, xruns),
+        cpal::SampleFormat::F32 => {
+            build_typed::<f32>(device, config, layout, ring, level, xruns, tuning)
+        }
+        cpal::SampleFormat::I16 => {
+            build_typed::<i16>(device, config, layout, ring, level, xruns, tuning)
+        }
+        cpal::SampleFormat::U16 => {
+            build_typed::<u16>(device, config, layout, ring, level, xruns, tuning)
+        }
+        cpal::SampleFormat::I32 => {
+            build_typed::<i32>(device, config, layout, ring, level, xruns, tuning)
+        }
+        cpal::SampleFormat::F64 => {
+            build_typed::<f64>(device, config, layout, ring, level, xruns, tuning)
+        }
         _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
     }
 }
@@ -391,6 +518,7 @@ fn build_typed<T>(
     ring: &Arc<Mutex<RingBuffer>>,
     level: &Arc<AtomicU32>,
     xruns: &Arc<AtomicU64>,
+    tuning: &Arc<AudioTuning>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     T: cpal::SizedSample,
@@ -399,7 +527,9 @@ where
     let ring = Arc::clone(ring);
     let level = Arc::clone(level);
     let error_xruns = Arc::clone(xruns);
+    let tuning = Arc::clone(tuning);
     let channels = layout.channels.max(1);
+    let mut processor = InputProcessor::new(layout.input_rate);
     let mut resampler = (layout.input_rate != layout.output_rate)
         .then(|| LinearResampler::new(layout.input_rate, layout.output_rate));
     let mut mono: Vec<f32> = Vec::with_capacity(AUDIO_SCRATCH_SAMPLES);
@@ -416,11 +546,7 @@ where
                 mono.push(<f32 as cpal::Sample>::from_sample(data[index]));
                 index += channels;
             }
-            let rms = if mono.is_empty() {
-                0.0
-            } else {
-                (mono.iter().map(|sample| sample * sample).sum::<f32>() / mono.len() as f32).sqrt()
-            };
+            let rms = processor.process(&mut mono, tuning.gain());
             // 声の立ち上がりへ即座に追従し、無音へも素早く戻す。
             // ここで強く平滑化しすぎると、バーが声より遅れて見える。
             let coefficient = if rms > smoothed { 0.88 } else { 0.30 };
@@ -623,5 +749,82 @@ mod tests {
         let tail = &samples[8_000..];
         let mean = tail.iter().sum::<f32>() / tail.len() as f32;
         assert!(mean.abs() < 1e-3, "mean={mean}");
+    }
+
+    #[test]
+    fn input_gain_amplifies_and_clamps_samples() {
+        let mut processor = InputProcessor::new(16_000);
+        let mut samples = vec![0.25, -0.25, 0.6, -0.6];
+        let level = processor.process(&mut samples, 2.0);
+        assert!((samples[0] - 0.5).abs() < 1e-6);
+        assert!((samples[1] + 0.5).abs() < 1e-6);
+        assert!((samples[2] - 1.0).abs() < 1e-6);
+        assert!((samples[3] + 1.0).abs() < 1e-6);
+        let expected_rms = ((0.5f32 * 0.5 + 0.5 * 0.5 + 1.0 + 1.0) / 4.0).sqrt();
+        assert!((level - expected_rms).abs() < 1e-6);
+
+        // ゲイン自体も範囲内へクランプされる (3.0 が上限)。
+        let mut samples = vec![0.2, 0.2];
+        processor.process(&mut samples, 10.0);
+        assert!((samples[0] - 0.6).abs() < 1e-6);
+        let mut samples = vec![0.5];
+        processor.process(&mut samples, 0.01);
+        assert!((samples[0] - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn auto_cut_holds_for_250ms_then_mutes() {
+        let mut processor = InputProcessor::new(1_000);
+        let mut loud = vec![0.08f32; 10];
+        let level = processor.process(&mut loud, 1.0);
+        assert!(level > 0.0);
+        assert!(loud.iter().all(|sample| *sample > 0.0));
+
+        // 250ms 分 (10ms ブロック × 25) はカットせず通す。
+        for _ in 0..25 {
+            let mut quiet = vec![0.001f32; 10];
+            let level = processor.process(&mut quiet, 1.0);
+            assert!((level - 0.001).abs() < 1e-6);
+            assert!(quiet.iter().all(|sample| *sample > 0.0));
+        }
+        // 次のブロックから無音 (0.0) として扱う。
+        let mut quiet = vec![0.001f32; 10];
+        let level = processor.process(&mut quiet, 1.0);
+        assert_eq!(level, 0.0);
+        assert!(quiet.iter().all(|sample| *sample == 0.0));
+
+        // 再び閾値以上になれば通す。
+        let mut loud = vec![0.08f32; 10];
+        let level = processor.process(&mut loud, 1.0);
+        assert!(level > 0.0);
+        assert!(loud.iter().all(|sample| *sample > 0.0));
+    }
+
+    #[test]
+    fn auto_cut_cuts_tail_within_block_after_hold() {
+        let mut processor = InputProcessor::new(1_000);
+        let mut loud = vec![0.08f32; 10];
+        processor.process(&mut loud, 1.0);
+
+        // 250ms を超える 300ms ブロックでは、先頭 250 サンプルだけ通す。
+        let mut quiet = vec![0.001f32; 300];
+        let level = processor.process(&mut quiet, 1.0);
+        assert!(quiet[..250].iter().all(|sample| *sample == 0.001));
+        assert!(quiet[250..].iter().all(|sample| *sample == 0.0));
+        let expected = (0.001f32 * 0.001 * 250.0 / 250.0).sqrt();
+        assert!((level - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn auto_cut_compares_post_gain_rms() {
+        // ゲイン適用前はしきい値未満でも、3 倍すると超える入力。
+        let threshold = auto_cut_threshold_rms();
+        assert!(0.002 < threshold);
+        let mut processor = InputProcessor::new(1_000);
+        let mut samples = vec![0.002f32; 10];
+        let level = processor.process(&mut samples, 3.0);
+        assert!(level > 0.0);
+        assert!(samples.iter().all(|sample| *sample > 0.0));
+        assert!((level - 0.006).abs() < 1e-6);
     }
 }

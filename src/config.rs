@@ -50,6 +50,13 @@ pub(crate) const MAX_ACTIVE_PATHS: i32 = 4;
 pub(crate) const SILENCE_PEAK_THRESHOLD: f32 = 1e-4;
 /// ハイパスフィルタのカットオフ周波数 (Hz)。
 pub(crate) const HIGHPASS_CUTOFF_HZ: f64 = 80.0;
+/// ソフト側入力ゲインの下限・上限。
+pub(crate) const MIN_INPUT_GAIN: f32 = 0.2;
+pub(crate) const MAX_INPUT_GAIN: f32 = 3.0;
+/// 自動カットの開始レベル (%)。これ未満を無音化する。
+pub(crate) const AUTO_CUT_LEVEL_PERCENT: f32 = 20.0;
+/// 自動カットが閉じる前のホールド時間 (ms)。
+pub(crate) const AUTO_CUT_HOLD_MS: u32 = 250;
 /// tail サンプルの到着を待つ上限 (ms)。
 pub(crate) const WORKER_WAIT_TIMEOUT_MS: u64 = 2_000;
 /// tail 待ちのポーリング間隔 (ms)。
@@ -411,6 +418,8 @@ pub(crate) struct Config {
     // --- 音響前処理 ---
     pub(crate) highpass: bool,
     pub(crate) denoise: bool,
+    /// ソフト側の入力ゲイン (0.2〜3.0)。
+    pub(crate) input_gain: f32,
 
     // --- 貼り付け / クリップボード ---
     /// クリップボード設定後、Ctrl+V を送るまでの待機 (ms)。
@@ -468,6 +477,7 @@ impl Default for Config {
 
             highpass: false,
             denoise: false,
+            input_gain: 1.0,
 
             paste_delay_ms: 50,
             restore_clipboard: false,
@@ -558,6 +568,8 @@ pub(crate) struct Settings {
     /// 自前のサーバー / 共有フォルダを使う場合に指定する。
     #[serde(default)]
     pub(crate) model_base_url: String,
+    /// ソフト側の入力ゲイン (0.2〜3.0、既定 1.0)。
+    pub(crate) input_gain: f32,
 }
 
 impl Default for Settings {
@@ -647,6 +659,7 @@ impl Settings {
         config.live_preview = self.live_preview;
         config.preview_log_text = self.preview_log_text;
         config.model_base_url = self.model_base_url.trim().to_string();
+        config.input_gain = self.input_gain.clamp(MIN_INPUT_GAIN, MAX_INPUT_GAIN);
     }
 
     /// 実行時 [`Config`] から保存用の設定を作る。
@@ -676,6 +689,7 @@ impl Settings {
             live_preview: config.live_preview,
             preview_log_text: config.preview_log_text,
             model_base_url: config.model_base_url.clone(),
+            input_gain: config.input_gain,
         }
     }
 }
@@ -1063,11 +1077,13 @@ mod tests {
         settings.first_run = false;
         settings.model = "reazonspeech".to_string();
         settings.sound_theme = "chime".to_string();
+        settings.input_gain = 1.8;
         settings.sound_volume = 2.0;
         settings.num_threads = 99;
         settings.model_base_url = "https://models.example.co.jp/barevoice".to_string();
         settings.apply_to(&mut config);
         assert_eq!(config.model, "reazonspeech");
+        assert!((config.input_gain - 1.8).abs() < f32::EPSILON);
         assert_eq!(config.sound_theme, SoundTheme::Chime);
         assert!((config.sound_volume - 1.0).abs() < f32::EPSILON);
         assert_eq!(config.num_threads, 16);
@@ -1233,6 +1249,30 @@ mod tests {
         assert!(settings.first_run);
         assert!(!settings.live_preview);
         assert!(!settings.preview_log_text);
+        assert!((settings.input_gain - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn input_tuning_clamps_and_roundtrips() {
+        let mut config = Config::default();
+        let mut settings = Settings::from_config(&config);
+        settings.first_run = false;
+        settings.input_gain = 0.05;
+        settings.apply_to(&mut config);
+        assert!((config.input_gain - MIN_INPUT_GAIN).abs() < f32::EPSILON);
+
+        settings.input_gain = 10.0;
+        settings.apply_to(&mut config);
+        assert!((config.input_gain - MAX_INPUT_GAIN).abs() < f32::EPSILON);
+
+        settings.input_gain = 2.5;
+        settings.apply_to(&mut config);
+        assert!((config.input_gain - 2.5).abs() < f32::EPSILON);
+        assert_eq!(Settings::from_config(&config).input_gain, 2.5);
+
+        let text = toml::to_string_pretty(&settings).expect("TOML へ変換");
+        let parsed: Settings = toml::from_str(&text).expect("TOML から復元");
+        assert_eq!(parsed, settings);
     }
 
     #[test]

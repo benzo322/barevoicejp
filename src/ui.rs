@@ -522,6 +522,15 @@ fn handle_ipc(
             notice,
             notice_id,
         ),
+        "audio_tuning" => {
+            if let Some(gain) = value
+                .get("input_gain")
+                .and_then(Value::as_f64)
+                .map(|value| value as f32)
+            {
+                app.preview_audio_tuning(gain);
+            }
+        }
         "preview_reading" => {
             let target = value.get("target").and_then(Value::as_str).unwrap_or("");
             let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
@@ -972,6 +981,7 @@ fn settings_for_ui(settings: &Settings) -> Value {
         "floating_bar": settings.floating_bar,
         "live_preview": settings.live_preview,
         "preview_log_text": settings.preview_log_text,
+        "input_gain": settings.input_gain,
     })
 }
 
@@ -1061,6 +1071,7 @@ mod tests {
             live_preview: true,
             preview_log_text: false,
             model_base_url: "https://models.example/?sig=secret".to_string(),
+            input_gain: 1.75,
         };
         let dto = settings_for_ui(&original);
         let text = dto.to_string();

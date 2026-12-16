@@ -16,6 +16,7 @@ let lastAutoReading = "";
 let readingRequestId = 0;
 let readingTimer = 0;
 let level = 0;
+let audioPreview = null;
 let tab = "control";
 
 const LABELS = {
@@ -370,6 +371,7 @@ function renderControls() {
   }
   $("#volumeValue").textContent = `${Math.round(settings.sound_volume * 100)}%`;
   paintVolume(settings.sound_volume);
+  renderAudioTuning();
 
   const paths = state.paths || {};
   $("#dictPaths").innerHTML = `<b>words.txt</b> ${esc(paths.words || "")}<br><b>config.toml</b> ${esc(paths.config || "")}`;
@@ -489,26 +491,52 @@ function levelPercent(value) {
   return Math.min(1, Math.sqrt(Math.max(0, value) * 9));
 }
 
-// スライダーの塗りを現在値まで伸ばす。WebKit は背景を自前で描くので JS で塗る。
-function paintVolume(value) {
-  const percent = Math.max(0, Math.min(1, Number(value) || 0)) * 100;
-  $("#volume").style.background =
-    `linear-gradient(90deg, var(--accent) ${percent}%, #e4e7ec ${percent}%)`;
+function clampNumber(value, min, max, fallback) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.min(max, Math.max(min, number));
 }
 
-// 入力レベルをメーターと波形へ反映する。
+function audioGain(settings) {
+  const source = settings || (state && state.settings) || {};
+  return clampNumber(source.input_gain, 0.2, 3, 1);
+}
+
+function currentAudioGain() {
+  if (audioPreview !== null) return audioPreview;
+  return audioGain();
+}
+
+// スライダーの塗りを現在値まで伸ばす。WebKit は背景を自前で描くので JS で塗る。
+function paintRange(input, percent) {
+  const clamped = Math.max(0, Math.min(1, Number(percent) || 0)) * 100;
+  input.style.background =
+    `linear-gradient(90deg, var(--accent) ${clamped}%, #e4e7ec ${clamped}%)`;
+}
+
+function paintVolume(value) {
+  paintRange($("#volume"), Number(value) || 0);
+}
+
+// 入力ゲインの表示とメーターを同期する。
+function renderAudioTuning() {
+  const gain = currentAudioGain();
+  const gainInput = $("#inputGain");
+  if (document.activeElement !== gainInput) gainInput.value = String(gain);
+  $("#inputGainValue").textContent = `${gain.toFixed(2)}×`;
+  paintRange(gainInput, (gain - 0.2) / 2.8);
+  applyLevel(level);
+}
+
+// 入力レベルをメーターへ反映する。
+// 適正レベルの開始ライン (20%) 未満は自動カット帯として控えめに表示する。
 function applyLevel(value) {
   level = value || 0;
   const percent = levelPercent(level);
-  $("#levelFill").style.width = `${(percent * 100).toFixed(1)}%`;
-  $("#levelValue").textContent = `${Math.round(percent * 100)}%`;
-  const bars = $$("#meterBars span");
-  const now = performance.now() / 90;
-  bars.forEach((bar, index) => {
-    const wobble = Math.sin(now + index * 0.85) * 0.5 + 0.5;
-    const height = 8 + (percent * 74) * (0.5 + 0.5 * wobble);
-    bar.style.height = `${height.toFixed(1)}%`;
-  });
+  const scaled = percent * 100;
+  $("#levelFill").style.width = `${scaled.toFixed(1)}%`;
+  $("#levelValue").textContent = `${Math.round(scaled)}%`;
+  $("#inputMeter").classList.toggle("cut", scaled < 20);
 }
 
 // プレビューの波形を状態に合わせて毎フレーム動かす。
@@ -732,6 +760,28 @@ $("#volume").addEventListener("input", event => {
 $("#volume").addEventListener("change", event => {
   save({ sound_volume: Number(event.target.value) });
 });
+
+function readInputGain() {
+  return clampNumber($("#inputGain").value, 0.2, 3, 1);
+}
+
+function previewAudioTuning() {
+  const gain = readInputGain();
+  audioPreview = gain;
+  if (state) state.settings.input_gain = gain;
+  renderAudioTuning();
+  ipc({ cmd: "audio_tuning", input_gain: gain });
+}
+
+function commitAudioTuning() {
+  const gain = readInputGain();
+  audioPreview = null;
+  if (state) state.settings.input_gain = gain;
+  save({ input_gain: gain });
+}
+
+$("#inputGain").addEventListener("input", previewAudioTuning);
+$("#inputGain").addEventListener("change", commitAudioTuning);
 
 $("#openWords").addEventListener("click", event => {
   event.preventDefault();

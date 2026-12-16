@@ -20,6 +20,7 @@
 | `floating_bar` | `true` | フローティングバーを表示 |
 | `live_preview` | `false` | 発話中に VAD + 逐次再推論で仮テキストを更新（SenseVoice / ReazonSpeech のみ） |
 | `preview_log_text` | `false` | ライブプレビューの認識本文をデバッグログへ出す |
+| `input_gain` | `1.0` | ソフト側の入力ゲイン（0.2〜3.0）。サンプルへ掛けてから ±1.0 にクランプする |
 
 `model_base_url` と `preview_log_text` は設定画面に項目がなく、`config.toml` を直接編集する（変更後は再起動）。
 

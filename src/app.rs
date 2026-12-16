@@ -848,7 +848,17 @@ impl App {
 
     /// 設定画面の変更を反映する (必要ならエンジンを再初期化)。
     pub(crate) fn apply_config(&self, config: Config) {
+        if let Some(capture) = &self.capture {
+            capture.set_tuning(config.input_gain);
+        }
         self.shared.update_config(config);
+    }
+
+    /// スライダー操作中のゲインを保存せず即座に反映する。
+    pub(crate) fn preview_audio_tuning(&self, input_gain: f32) {
+        if let Some(capture) = &self.capture {
+            capture.set_tuning(input_gain);
+        }
     }
 
     /// モデル変更後にエンジンを作り直す。

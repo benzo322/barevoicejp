@@ -206,16 +206,24 @@
   .preview-caption{text-align:center;font-size:11px;color:var(--muted);margin:0}
 
   .meter{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
-  .meter-head{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:7px}
+  .meter-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px}
   .meter-label{font-size:10px;font-weight:650;letter-spacing:.08em;color:var(--soft)}
   .meter-value{font-family:"Cascadia Code","Consolas",monospace;font-size:11px;
-    font-weight:600;color:var(--accent)}
-  .meter-track{height:7px;border-radius:99px;background:#eef0f4;overflow:hidden}
-  .meter-track > i{display:block;height:100%;width:0;border-radius:inherit;transition:width .09s linear;
-    background:linear-gradient(90deg,#7dd3fc,var(--sky),var(--accent))}
-  .meter-bars{display:flex;align-items:flex-end;gap:3px;height:34px;margin-top:12px}
-  .meter-bars span{flex:1;border-radius:3px;background:var(--sky);opacity:.55;
-    height:8%;transition:height .09s linear}
+    font-weight:600;color:var(--accent);min-width:34px;text-align:right}
+  .meter.cut .meter-value{color:var(--soft)}
+  .meter-track{position:relative;height:10px;border-radius:5px;overflow:hidden;
+    background:linear-gradient(90deg,#e4e7ec 0 20%,#d1fae5 20% 85%,#ffedd5 85% 100%)}
+  .meter-fill{position:relative;z-index:2;display:block;height:100%;width:0;border-radius:inherit;
+    transition:width .09s linear;background:rgba(15,23,42,.16)}
+  .meter.cut .meter-fill{background:rgba(71,85,105,.18)}
+  .meter-hint{margin:8px 0 0;font-size:10.5px;color:var(--soft)}
+  .tuner{display:grid;gap:11px;margin-top:13px}
+  .tuner-row{display:flex;flex-direction:column;gap:6px}
+  .tuner-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+  .tuner-label{font-size:11.5px;font-weight:550;color:var(--text)}
+  .tuner-value{font-family:"Cascadia Code","Consolas",monospace;font-size:10.5px;font-weight:600;
+    color:var(--accent);font-variant-numeric:tabular-nums}
+  .tuner input[type=range]{width:100%;flex:none}
 
   /* ── モデル ────────────────────────────── */
   .grid.models{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
@@ -478,7 +486,7 @@
           <div class="col-stack">
           <div class="card">
             <div class="card-head">
-              <div><h2>マイク</h2><p class="sub">入力デバイスを切り替えます。</p></div>
+              <div><h2>マイク</h2><p class="sub">入力デバイスと音量を調整します。</p></div>
             </div>
             <div class="field">
               <label for="deviceSelect">入力デバイス</label>
@@ -488,10 +496,21 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
               <div id="micBannerText"></div>
             </div>
-            <div class="meter">
-              <div class="meter-head"><span class="meter-label">入力レベル</span><span class="meter-value" id="levelValue">0%</span></div>
-              <div class="meter-track"><i id="levelFill"></i></div>
-              <div class="meter-bars" id="meterBars"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+            <div class="meter" id="inputMeter">
+              <div class="meter-head">
+                <span class="meter-label">入力レベル</span>
+                <span class="meter-value" id="levelValue">0%</span>
+              </div>
+              <div class="meter-track" id="meterTrack">
+                <i class="meter-fill" id="levelFill"></i>
+              </div>
+              <p class="meter-hint">話したときに緑の範囲に入るよう調整してください。</p>
+              <div class="tuner">
+                <div class="tuner-row">
+                  <div class="tuner-head"><label class="tuner-label" for="inputGain">入力ゲイン（音量）</label><span class="tuner-value" id="inputGainValue">1.00×</span></div>
+                  <input type="range" id="inputGain" min="0.2" max="3" step="0.05" value="1">
+                </div>
+              </div>
             </div>
           </div>
 
