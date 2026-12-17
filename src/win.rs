@@ -454,19 +454,22 @@ impl Drop for ClipboardGuard {
     }
 }
 
-/// クリップボードのテキストを読み取る。テキストが無ければ空文字列。
-pub(crate) fn clipboard_get() -> Result<String, String> {
+/// 復元用に現在のテキストを読み取る。
+///
+/// テキスト形式が無い、または空の場合は `None`。非テキスト形式しか無い
+/// クリップボードを空文字で上書きしないために呼び出し側で区別する。
+pub(crate) fn clipboard_get_text_snapshot() -> Result<Option<String>, String> {
     // 読み取りだけなら所有者は不要。ウィンドウがあれば流用する。
     let owner = clipboard_owner().unwrap_or(std::ptr::null_mut());
     let _clipboard = ClipboardGuard::open(owner)?;
     // SAFETY: ガードがクリップボードを開いたまま保持している。
     unsafe {
         if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
-            return Ok(String::new());
+            return Ok(None);
         }
         let handle = GetClipboardData(CF_UNICODETEXT);
         if handle.is_null() {
-            return Ok(String::new());
+            return Ok(None);
         }
         let pointer = GlobalLock(handle as _);
         if pointer.is_null() {
@@ -482,7 +485,11 @@ pub(crate) fn clipboard_get() -> Result<String, String> {
         }
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(wide, length));
         GlobalUnlock(handle as _);
-        Ok(text)
+        if text.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(text))
+        }
     }
 }
 
@@ -945,18 +952,19 @@ mod tests {
     /// 失敗するため、このテストがその退行を検出する。
     ///
     /// 実行するとクリップボードを一時的に書き換える。終了時に元のテキスト
-    /// (テキストが無ければ空文字列) へ戻す。
+    /// がある場合だけ戻す（非テキスト内容を空文字で上書きしない）。
     #[test]
     fn writes_clipboard_with_owner_window() {
-        let original = clipboard_get();
+        let original = clipboard_get_text_snapshot();
         let marker = format!("BAREVoiceJP clipboard test {}", std::process::id());
         clipboard_set(&marker).expect("クリップボードへ書き込めること");
         assert_eq!(
-            clipboard_get().expect("クリップボードを読み取れること"),
-            marker
+            clipboard_get_text_snapshot().expect("クリップボードを読み取れること"),
+            Some(marker)
         );
-        let original = original.unwrap_or_default();
-        if let Err(exc) = clipboard_set(&original) {
+        if let Some(original) = original.expect("退避")
+            && let Err(exc) = clipboard_set(&original)
+        {
             eprintln!("クリップボードを復元できません: {exc}");
         }
     }

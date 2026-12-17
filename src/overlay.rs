@@ -5,7 +5,7 @@
 //! 半透明カプセルに収める。Win32 のレイヤードウィンドウに tiny-skia で
 //! 描画するため、フォーカスを奪わず、クリックも透過する。
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -48,6 +48,12 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const CLASS_NAME: &str = "BAREVoiceJPOverlay";
 const TIMER_ID: usize = 1;
+/// 録音・推論・アニメーション中の更新間隔。
+const ACTIVE_TIMER_MS: u32 = 16;
+/// 待機中に変化を確認する間隔。
+const IDLE_TIMER_MS: u32 = 50;
+/// 非表示かつ無効時の確認間隔。
+const HIDDEN_TIMER_MS: u32 = 250;
 /// 影を含めたウィンドウの論理サイズ。
 const WINDOW_WIDTH: f32 = 170.0;
 const WINDOW_HEIGHT: f32 = 56.0;
@@ -118,6 +124,7 @@ impl Overlay {
         visual: Arc<AtomicU8>,
         enabled: Arc<AtomicBool>,
         preview: Arc<Mutex<crate::preview::PreviewSnapshot>>,
+        preview_generation: Arc<AtomicU64>,
         proxy: EventLoopProxy<UiEvent>,
     ) -> Result<Self, String> {
         let class = wide(CLASS_NAME);
@@ -168,9 +175,17 @@ impl Overlay {
                 ));
             }
 
-            let ctx = Box::new(Ctx::new(hwnd, level, visual, enabled, preview, proxy));
+            let ctx = Box::new(Ctx::new(
+                hwnd,
+                level,
+                visual,
+                enabled,
+                preview,
+                preview_generation,
+                proxy,
+            ));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctx) as isize);
-            SetTimer(hwnd, TIMER_ID, 16, None);
+            SetTimer(hwnd, TIMER_ID, ACTIVE_TIMER_MS, None);
             Ok(Self { hwnd })
         }
     }
@@ -185,6 +200,41 @@ impl Drop for Overlay {
     }
 }
 
+/// 1 ティックで描画に影響する入力のスナップショット。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrameSample {
+    state: VisualState,
+    level: f32,
+    preview_generation: u64,
+    preview_lines: usize,
+    window_width: f32,
+    window_height: f32,
+    width: f32,
+    height: f32,
+    alpha: f32,
+    hover_t: f32,
+    visible: bool,
+}
+
+fn frame_changed(before: &FrameSample, after: &FrameSample) -> bool {
+    before != after
+}
+
+fn timer_interval_ms(enabled: bool, visible: bool, active: bool, settling: bool) -> u32 {
+    if !enabled {
+        return if visible {
+            ACTIVE_TIMER_MS
+        } else {
+            HIDDEN_TIMER_MS
+        };
+    }
+    if active || settling || !visible {
+        ACTIVE_TIMER_MS
+    } else {
+        IDLE_TIMER_MS
+    }
+}
+
 /// オーバーレイの描画・ホバー・アニメーション状態。
 struct Ctx {
     hwnd: HWND,
@@ -192,6 +242,7 @@ struct Ctx {
     visual: Arc<AtomicU8>,
     enabled: Arc<AtomicBool>,
     preview: Arc<Mutex<crate::preview::PreviewSnapshot>>,
+    preview_generation: Arc<AtomicU64>,
     proxy: EventLoopProxy<UiEvent>,
     scale: f32,
     surface: Option<Surface>,
@@ -215,6 +266,9 @@ struct Ctx {
     alpha: f32,
     last_state: VisualState,
     state_since: Instant,
+    seen_preview_generation: u64,
+    timer_ms: u32,
+    render_dirty: bool,
 }
 
 impl Ctx {
@@ -224,6 +278,7 @@ impl Ctx {
         visual: Arc<AtomicU8>,
         enabled: Arc<AtomicBool>,
         preview: Arc<Mutex<crate::preview::PreviewSnapshot>>,
+        preview_generation: Arc<AtomicU64>,
         proxy: EventLoopProxy<UiEvent>,
     ) -> Self {
         let mut ctx = Self {
@@ -232,6 +287,7 @@ impl Ctx {
             visual,
             enabled,
             preview,
+            preview_generation,
             proxy,
             scale: 1.0,
             surface: None,
@@ -251,6 +307,9 @@ impl Ctx {
             alpha: 0.0,
             last_state: VisualState::Idle,
             state_since: Instant::now(),
+            seen_preview_generation: u64::MAX,
+            timer_ms: ACTIVE_TIMER_MS,
+            render_dirty: true,
         };
         ctx.reposition();
         ctx
@@ -263,6 +322,7 @@ impl Ctx {
         self.scale = scale;
         self.surface = None;
         self.pixmap = None;
+        self.render_dirty = true;
     }
 
     fn reposition(&mut self) {
@@ -287,6 +347,7 @@ impl Ctx {
         unsafe {
             SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
         }
+        self.render_dirty = true;
     }
 
     /// ウィンドウサイズが変わったとき、下端を固定したまま位置と大きさを更新する。
@@ -437,8 +498,56 @@ impl Ctx {
         }
     }
 
-    /// 16ms ごとに状態を補間し、必要なら描き直す。
+    fn current_level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    fn frame_sample(
+        &self,
+        state: VisualState,
+        level: f32,
+        preview_generation: u64,
+        preview_lines: usize,
+    ) -> FrameSample {
+        let level_visible = state != VisualState::Idle || preview_lines > 0;
+        FrameSample {
+            state,
+            level: if level_visible { level } else { 0.0 },
+            preview_generation,
+            preview_lines,
+            window_width: self.window_width,
+            window_height: self.window_height,
+            width: self.width,
+            height: self.height,
+            alpha: self.alpha,
+            hover_t: self.hover_t,
+            visible: self.visible,
+        }
+    }
+
+    fn update_timer(&mut self, interval_ms: u32) {
+        if self.timer_ms == interval_ms {
+            return;
+        }
+        self.timer_ms = interval_ms;
+        // SAFETY: hwnd はこのウィンドウ。同じ ID のタイマーを置き換える。
+        unsafe {
+            SetTimer(self.hwnd, TIMER_ID, interval_ms, None);
+        }
+    }
+
+    /// 状態を補間し、描画入力が変化したときだけ描き直す。
     fn tick(&mut self) {
+        let previous_state = self.last_state;
+        let previous_level = self.current_level();
+        let previous_generation = self.seen_preview_generation;
+        let before = self.frame_sample(
+            previous_state,
+            previous_level,
+            previous_generation,
+            self.preview_lines,
+        );
+
         let state = VisualState::from_u8(self.visual.load(Ordering::Relaxed));
         if state != self.last_state {
             self.last_state = state;
@@ -458,7 +567,7 @@ impl Ctx {
         if !enabled {
             self.preview_lines = 0;
             if self.visible {
-                self.alpha -= 0.09;
+                self.alpha = (self.alpha - 0.09).max(0.0);
                 if self.alpha <= 0.0 {
                     self.alpha = 0.0;
                     self.visible = false;
@@ -466,15 +575,32 @@ impl Ctx {
                     unsafe {
                         windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(self.hwnd, SW_HIDE);
                     }
-                } else {
-                    self.render(VisualState::Idle);
                 }
             }
+            let after = self.frame_sample(
+                VisualState::Idle,
+                self.current_level(),
+                self.seen_preview_generation,
+                self.preview_lines,
+            );
+            let dirty = self.render_dirty || frame_changed(&before, &after);
+            if dirty {
+                if self.visible {
+                    self.render(VisualState::Idle);
+                }
+                self.render_dirty = false;
+            }
+            self.update_timer(timer_interval_ms(false, self.visible, false, false));
             return;
         }
 
-        // プレビュー本文を整形し、行数に応じてウィンドウを上へ広げる。
-        let lines = self.refresh_text();
+        // プレビュー本文は世代番号が変わったときだけ読んで整形する。
+        let generation = self.preview_generation.load(Ordering::Acquire);
+        if generation != self.seen_preview_generation {
+            self.seen_preview_generation = generation;
+            self.refresh_text();
+        }
+        let lines = self.preview_lines;
         let resized = self.update_window_size(lines);
         if resized && self.visible {
             self.apply_window_size();
@@ -541,7 +667,23 @@ impl Ctx {
         if (target_height - self.height).abs() < 0.05 {
             self.height = target_height;
         }
-        self.render(state);
+
+        let after = self.frame_sample(
+            state,
+            self.current_level(),
+            self.seen_preview_generation,
+            self.preview_lines,
+        );
+        let dirty = self.render_dirty || frame_changed(&before, &after) || active;
+        if dirty {
+            self.render(state);
+            self.render_dirty = false;
+        }
+        let settling = self.alpha < 1.0
+            || self.width != target_width
+            || self.height != target_height
+            || self.hover_t != hover_target;
+        self.update_timer(timer_interval_ms(true, self.visible, active, settling));
     }
 
     fn window_x(&self, width: i32) -> i32 {
@@ -1460,6 +1602,52 @@ mod tests {
         assert_eq!(
             two - PREVIEW_BOTTOM_MARGIN,
             PREVIEW_TOP_MARGIN + preview_capsule_height(PREVIEW_MAX_LINES)
+        );
+    }
+
+    #[test]
+    fn unchanged_idle_frame_does_not_request_redraw() {
+        let frame = FrameSample {
+            state: VisualState::Idle,
+            level: 0.0,
+            preview_generation: 1,
+            preview_lines: 0,
+            window_width: WINDOW_WIDTH,
+            window_height: WINDOW_HEIGHT,
+            width: IDLE_WIDTH,
+            height: IDLE_HEIGHT,
+            alpha: 1.0,
+            hover_t: 0.0,
+            visible: true,
+        };
+        assert!(!frame_changed(&frame, &frame));
+
+        let mut changed = frame;
+        changed.level = 0.2;
+        assert!(frame_changed(&frame, &changed), "レベル変化を検出しない");
+        let mut changed = frame;
+        changed.preview_generation = 2;
+        assert!(
+            frame_changed(&frame, &changed),
+            "プレビュー世代を検出しない"
+        );
+        let mut changed = frame;
+        changed.state = VisualState::Recording;
+        assert!(frame_changed(&frame, &changed), "状態変化を検出しない");
+    }
+
+    #[test]
+    fn idle_timer_is_slower_than_active_timer() {
+        assert_eq!(
+            timer_interval_ms(false, false, false, false),
+            HIDDEN_TIMER_MS
+        );
+        assert_eq!(timer_interval_ms(true, true, false, false), IDLE_TIMER_MS);
+        assert_eq!(timer_interval_ms(true, true, true, false), ACTIVE_TIMER_MS);
+        assert_eq!(timer_interval_ms(true, true, false, true), ACTIVE_TIMER_MS);
+        assert_eq!(
+            timer_interval_ms(false, true, false, false),
+            ACTIVE_TIMER_MS
         );
     }
 

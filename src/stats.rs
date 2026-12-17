@@ -5,7 +5,6 @@
 //! クラッシュや電源断で既存の統計が半端な JSON にならないようにする。
 
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -73,37 +72,10 @@ impl Stats {
     /// 一時ファイルへ書き切って `sync_all` した後に置き換えるため、
     /// 途中で落ちても `stats.json` は旧内容か新内容のどちらかになる。
     pub(crate) fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            && let Err(exc) = fs::create_dir_all(parent)
-        {
-            return Err(format!(
-                "統計ディレクトリを作成できません ({}): {exc}",
-                parent.display()
-            ));
-        }
         let text = serde_json::to_vec_pretty(self)
             .map_err(|exc| format!("統計を JSON に変換できません: {exc}"))?;
-        let temp = path.with_extension("json.tmp");
-        let mut file = match fs::File::create(&temp) {
-            Ok(file) => file,
-            Err(exc) => {
-                let _ = fs::remove_file(&temp);
-                return Err(format!("統計を保存できません ({}): {exc}", temp.display()));
-            }
-        };
-        if let Err(exc) = file.write_all(&text).and_then(|()| file.sync_all()) {
-            drop(file);
-            let _ = fs::remove_file(&temp);
-            return Err(format!("統計を保存できません ({}): {exc}", temp.display()));
-        }
-        drop(file);
-        if let Err(exc) = fs::rename(&temp, path) {
-            let _ = fs::remove_file(&temp);
-            return Err(format!("統計を保存できません ({}): {exc}", path.display()));
-        }
-        Ok(())
+        crate::atomic_file::write(path, &text)
+            .map_err(|exc| format!("統計を保存できません ({}): {exc}", path.display()))
     }
 
     /// 日付が変わっていれば当日分を 0 に戻す。戻したときだけ true。

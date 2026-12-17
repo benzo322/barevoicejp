@@ -4,8 +4,7 @@
 //! 書き込みは `stats.json` と同じく一時ファイルへ書き切ってから
 //! `rename` するため、クラッシュしても既存の履歴は壊れない。
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -64,37 +63,10 @@ impl History {
 
     /// 履歴を JSON としてアトミックに保存する。
     pub(crate) fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            && let Err(exc) = fs::create_dir_all(parent)
-        {
-            return Err(format!(
-                "履歴ディレクトリを作成できません ({}): {exc}",
-                parent.display()
-            ));
-        }
         let text = serde_json::to_vec_pretty(self)
             .map_err(|exc| format!("履歴を JSON に変換できません: {exc}"))?;
-        let temp = path.with_extension("json.tmp");
-        let mut file = match File::create(&temp) {
-            Ok(file) => file,
-            Err(exc) => {
-                let _ = fs::remove_file(&temp);
-                return Err(format!("履歴を保存できません ({}): {exc}", temp.display()));
-            }
-        };
-        if let Err(exc) = file.write_all(&text).and_then(|()| file.sync_all()) {
-            drop(file);
-            let _ = fs::remove_file(&temp);
-            return Err(format!("履歴を保存できません ({}): {exc}", temp.display()));
-        }
-        drop(file);
-        if let Err(exc) = fs::rename(&temp, path) {
-            let _ = fs::remove_file(&temp);
-            return Err(format!("履歴を保存できません ({}): {exc}", path.display()));
-        }
-        Ok(())
+        crate::atomic_file::write(path, &text)
+            .map_err(|exc| format!("履歴を保存できません ({}): {exc}", path.display()))
     }
 
     /// 最新の 1 件を先頭へ追加し、上限を超えた古い履歴を捨てる。

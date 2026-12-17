@@ -11,10 +11,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::audio::{AudioCapture, RingBuffer};
+use crate::clipboard::ClipboardRestore;
 use crate::config::{self, Config};
 use crate::engine::Engine;
 use crate::history::{self, History, HistoryEntry};
 use crate::models;
+use crate::persistence::PersistQueue;
 use crate::preview::{LocalAgreement, PreviewSnapshot};
 use crate::state::{
     AppState, HybridRelease, HybridState, PressOutcome, ReleaseOutcome, StateMachine, VisualState,
@@ -130,8 +132,16 @@ pub(crate) struct Shared {
     stats: Mutex<Stats>,
     /// 直近の認識テキスト (新しい順)。
     history: Mutex<History>,
+    /// 履歴・統計の単一 writer スレッド。
+    persistence: Arc<PersistQueue>,
+    /// クリップボード復元の遅延実行。
+    clipboard: Arc<ClipboardRestore>,
     /// 発話中のプレビュー (確定・仮)。オーバーレイが読む。
     preview: Arc<Mutex<PreviewSnapshot>>,
+    /// プレビュー内容の世代番号。オーバーレイは変化時だけ読む。
+    preview_generation: Arc<AtomicU64>,
+    /// 履歴・辞書など UI キャッシュの元になる内容の世代番号。
+    content_revision: AtomicU64,
     /// セルフアップデートの確認・ダウンロード状態。
     update: Mutex<crate::update::UpdateState>,
     /// 更新確認/適用スレッドの二重起動防止。
@@ -140,6 +150,7 @@ pub(crate) struct Shared {
 
 impl Shared {
     /// 辞書を読み込み、共有状態を初期化する。
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config: Config,
         ring: Arc<Mutex<RingBuffer>>,
@@ -148,6 +159,8 @@ impl Shared {
         hotwords_supported: bool,
         engine_ready: bool,
         engine_error: Option<String>,
+        persistence: Arc<PersistQueue>,
+        clipboard: Arc<ClipboardRestore>,
     ) -> Arc<Self> {
         text::ensure_hotwords_file(Path::new(text::HOTWORDS_PATH));
         text::ensure_words_file(Path::new(text::WORDS_PATH));
@@ -198,7 +211,11 @@ impl Shared {
             pending_tap: Mutex::new(None),
             stats: Mutex::new(Stats::load(Path::new(stats::STATS_PATH))),
             history: Mutex::new(History::load(Path::new(history::HISTORY_PATH))),
+            persistence,
+            clipboard,
             preview: Arc::new(Mutex::new(PreviewSnapshot::default())),
+            preview_generation: Arc::new(AtomicU64::new(0)),
+            content_revision: AtomicU64::new(0),
             update: Mutex::new(crate::update::UpdateState::default()),
             update_busy: AtomicBool::new(false),
         })
@@ -245,6 +262,7 @@ impl Shared {
         }
         *lock(&self.mtimes) = FileMtimes::read();
         self.rebuild_formatter();
+        self.note_content_change();
         info!("辞書を再読み込みしました");
     }
 
@@ -307,7 +325,7 @@ impl Shared {
         &self.visual
     }
 
-    /// 発話中のプレビュー (確定・仮)。オーバーレイが 16ms ごとに読む。
+    /// 発話中のプレビュー (確定・仮)。オーバーレイが変化時にだけ読む。
     pub(crate) fn preview_snapshot(&self) -> PreviewSnapshot {
         lock(&self.preview).clone()
     }
@@ -317,9 +335,15 @@ impl Shared {
         Arc::clone(&self.preview)
     }
 
+    /// プレビュー更新時に増える世代番号。
+    pub(crate) fn preview_generation(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.preview_generation)
+    }
+
     /// プレビューを更新する (ワーカーのみ)。
     fn set_preview(&self, snapshot: PreviewSnapshot) {
         *lock(&self.preview) = snapshot;
+        self.preview_generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// プレビューを空にする (録音終了・破棄時)。
@@ -354,22 +378,19 @@ impl Shared {
         current.clone()
     }
 
-    /// 貼り付けに成功した 1 発話を加算し、`stats.json` へ保存する。
-    ///
-    /// 保存に失敗してもメモリ上の値は進め、次の成功時に再試行する。
+    /// 貼り付けに成功した 1 発話を加算し、writer へ保存を依頼する。
     fn record_paste(&self, chars: u64) {
         if chars == 0 {
             return;
         }
         let today = stats::local_date();
-        let snapshot = {
+        let (snapshot, seq) = {
             let mut current = lock(&self.stats);
             current.record(chars, &today);
-            current.clone()
+            let seq = self.persistence.next_stats_seq();
+            (current.clone(), seq)
         };
-        if let Err(exc) = snapshot.save(Path::new(stats::STATS_PATH)) {
-            warn!("累積実績を保存できません: {exc}");
-        }
+        self.persistence.enqueue_stats(seq, snapshot);
     }
 
     /// 設定画面へ渡す認識履歴 (新しい順)。
@@ -377,35 +398,53 @@ impl Shared {
         lock(&self.history).entries.clone()
     }
 
-    /// 認識テキストを履歴へ追加し、`history.json` を更新する。
-    ///
-    /// 保存に失敗してもメモリ上には残し、次の成功時に再試行する。
+    /// 認識テキストを履歴へ追加し、writer へ保存を依頼する。
     fn record_history(&self, text: &str, model: &str) {
         if text.is_empty() {
             return;
         }
-        let snapshot = {
+        let (snapshot, seq) = {
             let mut current = lock(&self.history);
             current.record(HistoryEntry {
                 time: history::local_datetime(),
                 text: text.to_string(),
                 model: model.to_string(),
             });
-            current.clone()
+            let seq = self.persistence.next_history_seq();
+            (current.clone(), seq)
         };
-        if let Err(exc) = snapshot.save(Path::new(history::HISTORY_PATH)) {
-            warn!("認識履歴を保存できません: {exc}");
-        }
+        self.note_content_change();
+        self.persistence.enqueue_history(seq, snapshot);
     }
 
-    /// 履歴を全件削除し、`history.json` を更新する。
+    /// 履歴を全件削除し、writer へ保存を依頼する。
+    ///
+    /// 古い認識結果の保存が後から届いても、世代番号で適用されない。
     pub(crate) fn clear_history(&self) -> Result<(), String> {
-        let snapshot = {
+        let (snapshot, seq) = {
             let mut current = lock(&self.history);
             current.clear();
-            current.clone()
+            let seq = self.persistence.next_history_seq();
+            (current.clone(), seq)
         };
-        snapshot.save(Path::new(history::HISTORY_PATH))
+        self.note_content_change();
+        self.persistence.enqueue_history(seq, snapshot);
+        Ok(())
+    }
+
+    /// 設定画面の「コピー」など、貼り付け以外のテキスト書き込み。
+    pub(crate) fn copy_text_to_clipboard(&self, text: &str) -> Result<(), String> {
+        let _ = self.clipboard.begin_write();
+        self.clipboard.write_text(text)
+    }
+
+    /// 履歴・辞書など UI キャッシュに関わる内容の世代番号。
+    pub(crate) fn content_revision(&self) -> u64 {
+        self.content_revision.load(Ordering::SeqCst)
+    }
+
+    fn note_content_change(&self) {
+        self.content_revision.fetch_add(1, Ordering::SeqCst);
     }
 
     /// 現在のセルフアップデート状態。
@@ -676,6 +715,7 @@ impl Shared {
 
         if dictionaries_changed {
             self.rebuild_formatter();
+            self.note_content_change();
         }
 
         if current.hotwords != mtimes.hotwords {
@@ -757,6 +797,7 @@ fn build_formatter(
 pub(crate) struct App {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
+    persistence_worker: Option<JoinHandle<()>>,
     ring: Arc<Mutex<RingBuffer>>,
     level: Arc<AtomicU32>,
     capture: Option<AudioCapture>,
@@ -779,6 +820,15 @@ impl App {
     ) -> Result<Self, String> {
         let (tx, rx) = channel();
         let engine_ready = engine.is_some();
+        let (persistence, persistence_worker) = PersistQueue::start()?;
+        let clipboard = match ClipboardRestore::start() {
+            Ok(clipboard) => clipboard,
+            Err(exc) => {
+                persistence.shutdown();
+                let _ = persistence_worker.join();
+                return Err(exc);
+            }
+        };
         let shared = Shared::new(
             config,
             Arc::clone(&ring),
@@ -787,6 +837,8 @@ impl App {
             hotwords_supported,
             engine_ready,
             engine_error,
+            persistence,
+            clipboard,
         );
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
@@ -796,6 +848,7 @@ impl App {
         Ok(Self {
             shared,
             worker: Some(worker),
+            persistence_worker: Some(persistence_worker),
             ring,
             level,
             capture,
@@ -881,6 +934,11 @@ impl App {
         self.capture = None;
         let _ = self.shared.tx.send(Job::Shutdown);
         if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        self.shared.clipboard.shutdown();
+        self.shared.persistence.shutdown();
+        if let Some(worker) = self.persistence_worker.take() {
             let _ = worker.join();
         }
         info!("終了します...");
@@ -1359,13 +1417,20 @@ fn process(engine: &Engine, shared: &Shared, item: &Utterance) {
     }
     let chars = stats::char_count(&formatted);
     info!("認識結果: {chars} 文字 (本文はログに残しません)");
-    shared.record_history(&formatted, models::model_name(&config.model));
 
     lock(&shared.state).begin_pasting();
     shared.settle_visual();
-    let pasted = paste(&config, &formatted, item.released_at, item.target);
+    let pasted = paste(
+        &config,
+        &formatted,
+        item.released_at,
+        item.target,
+        &shared.clipboard,
+    );
     lock(&shared.state).finish_pasting();
     shared.settle_visual();
+    // 履歴と統計のディスク書き込みは貼り付け完了後に writer へ渡す。
+    shared.record_history(&formatted, models::model_name(&config.model));
     if pasted {
         // 貼り付けが成立した発話だけを実績に数える。
         shared.record_paste(chars);
@@ -1378,10 +1443,18 @@ fn process(engine: &Engine, shared: &Shared, item: &Utterance) {
 /// クリップボードへ格納し、Ctrl+V を 1 回送る。
 ///
 /// `restore_clipboard` が有効なら貼り付け後に元の内容へ戻す。
-fn paste(config: &Config, text: &str, released_at: Instant, target: usize) -> bool {
+fn paste(
+    config: &Config,
+    text: &str,
+    released_at: Instant,
+    target: usize,
+    clipboard: &ClipboardRestore,
+) -> bool {
+    // 以前の復元予約は新しい貼り付けで無効にする。
+    let generation = clipboard.begin_write();
     let original = if config.restore_clipboard {
-        match win::clipboard_get() {
-            Ok(original) => Some(original),
+        match clipboard.read_text_snapshot() {
+            Ok(original) => original,
             Err(exc) => {
                 warn!("クリップボードの退避をスキップ: {exc}");
                 None
@@ -1391,11 +1464,11 @@ fn paste(config: &Config, text: &str, released_at: Instant, target: usize) -> bo
         None
     };
 
-    if let Err(exc) = win::clipboard_set(text) {
+    if let Err(exc) = clipboard.write_text(text) {
         error!("クリップボードへ書き込めません: {exc}");
         // 書き込みに失敗したときは、退避した元の内容を戻す。
         if let Some(original) = original.as_deref()
-            && let Err(exc) = win::clipboard_set(original)
+            && let Err(exc) = clipboard.write_text(original)
         {
             warn!("退避したクリップボードを復元できません: {exc}");
         }
@@ -1431,15 +1504,11 @@ fn paste(config: &Config, text: &str, released_at: Instant, target: usize) -> bo
         if !paste_ok {
             warn!("貼り付けに失敗したため、認識結果をクリップボードに残します");
         } else if let Some(original) = original {
-            thread::sleep(Duration::from_millis(
-                config.clipboard_restore_delay_ms as u64,
-            ));
-            match win::clipboard_set(&original) {
-                Ok(()) => debug!("クリップボードを復元しました"),
-                Err(exc) => warn!("クリップボードの復元に失敗: {exc}"),
-            }
+            let delay = Duration::from_millis(config.clipboard_restore_delay_ms as u64);
+            clipboard.schedule_restore(generation, original, delay);
+            debug!("クリップボードの復元を予約しました");
         } else {
-            debug!("元クリップボードが無いため復元しません");
+            debug!("復元対象のテキストが無いためクリップボードを維持します");
         }
     }
     paste_ok
@@ -1468,6 +1537,8 @@ mod tests {
 
         let ring = Arc::new(Mutex::new(RingBuffer::new(samples.len().max(1))));
         let (tx, _rx) = channel();
+        let (persistence, _persistence_worker) = PersistQueue::start().expect("永続化");
+        let clipboard = ClipboardRestore::start().expect("クリップボード復元");
         let shared = Shared::new(
             config.clone(),
             Arc::clone(&ring),
@@ -1476,6 +1547,8 @@ mod tests {
             false,
             true,
             None,
+            persistence,
+            clipboard,
         );
         let vad = Vad::create_with_model(&config, &root.join("assets/silero_vad.onnx"))
             .expect("VAD を初期化");

@@ -9,7 +9,9 @@
 //! 常駐時はタスクトレイと設定画面 (WebView2) を提供する。
 
 mod app;
+mod atomic_file;
 mod audio;
+mod clipboard;
 mod config;
 mod dll;
 mod engine;
@@ -19,6 +21,7 @@ mod ime;
 mod logging;
 mod models;
 mod overlay;
+mod persistence;
 mod preview;
 mod sound;
 mod state;

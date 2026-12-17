@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -21,8 +22,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use wry::{WebView, WebViewBuilder};
 
-use crate::app::App;
+use crate::app::{App, Shared};
 use crate::config::{self, MODEL_IDS, Settings, SoundTheme};
+use crate::history::HistoryEntry;
 use crate::models;
 use crate::overlay::Overlay;
 use crate::sound;
@@ -35,6 +37,11 @@ use crate::win;
 /// トレイ・ワーカー・IPC からメインスレッドへ送るイベント。
 pub(crate) enum UiEvent {
     ShowSettings,
+    /// 背景で集計した重い UI 状態が準備できた。
+    HeavyState {
+        revision: u64,
+        state: HeavySnapshot,
+    },
     /// 更新通知・トレイメニューから、一般タブ (アップデート) を開く。
     ShowUpdate,
     /// 初回起動のオンボーディングで「はじめる」が押された。
@@ -85,6 +92,110 @@ struct Notice {
     message: String,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ModelDiskState {
+    installed: bool,
+    directory_exists: bool,
+    installed_bytes: u64,
+}
+
+#[derive(Clone)]
+struct DeviceCacheEntry {
+    name: String,
+    is_default: bool,
+}
+
+/// ディスク走査やデバイス列挙を含む UI 状態。背景スレッドで更新する。
+#[derive(Default)]
+pub(crate) struct HeavySnapshot {
+    models: Vec<ModelDiskState>,
+    history: Vec<HistoryEntry>,
+    words: Vec<(String, Option<String>)>,
+    devices: Vec<DeviceCacheEntry>,
+    default_device: Option<String>,
+    hotwords_file: bool,
+}
+
+#[derive(Default)]
+struct SnapshotCache {
+    revision: u64,
+    state: HeavySnapshot,
+}
+
+impl SnapshotCache {
+    /// 受信した背景スナップショットを、より新しい世代のときだけ採用する。
+    fn apply(&mut self, revision: u64, state: HeavySnapshot) -> bool {
+        if revision <= self.revision {
+            return false;
+        }
+        self.revision = revision;
+        self.state = state;
+        true
+    }
+
+    fn state(&self) -> &HeavySnapshot {
+        &self.state
+    }
+}
+
+fn compute_heavy(shared: &Arc<Shared>) -> HeavySnapshot {
+    let config = shared.snapshot();
+    let model_states = models::SPECS
+        .iter()
+        .map(|spec| {
+            let installed = models::is_installed(&config, spec.id);
+            let installed_bytes = if installed {
+                models::installed_bytes(&config.model_dir_for(spec.id))
+            } else {
+                0
+            };
+            ModelDiskState {
+                installed,
+                directory_exists: models::has_model_dir(&config, spec.id),
+                installed_bytes,
+            }
+        })
+        .collect();
+    let device_list = crate::audio::input_device_list();
+    let hotwords_file = config.has_hotwords_file();
+    HeavySnapshot {
+        models: model_states,
+        history: shared.history(),
+        words: shared.word_entries(),
+        devices: device_list
+            .devices
+            .into_iter()
+            .map(|device| DeviceCacheEntry {
+                name: device.name,
+                is_default: device.is_default,
+            })
+            .collect(),
+        default_device: device_list.default_name,
+        hotwords_file,
+    }
+}
+
+fn heavy_worker(shared: Arc<Shared>, proxy: EventLoopProxy<UiEvent>, rx: Receiver<u64>) {
+    while let Ok(mut revision) = rx.recv() {
+        // 計算中に複数の無効化が来たら、最新世代だけを計算する。
+        while let Ok(latest) = rx.try_recv() {
+            revision = latest;
+        }
+        let state = compute_heavy(&shared);
+        if proxy
+            .send_event(UiEvent::HeavyState { revision, state })
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+fn request_heavy(tx: &Sender<u64>, next_revision: &mut u64) {
+    *next_revision += 1;
+    let _ = tx.send(*next_revision);
+}
+
 /// 設定画面とトレイを起動し、終了までイベントループを回す。
 pub(crate) fn run(mut app: App) -> ! {
     // `first_run` は保存済みの値を維持し、CLI で上書きされた実行時設定だけを取り込む。
@@ -103,6 +214,21 @@ pub(crate) fn run(mut app: App) -> ! {
     let mut builder = EventLoopBuilder::<UiEvent>::with_user_event();
     let event_loop = builder.build();
     let proxy = event_loop.create_proxy();
+
+    let (heavy_tx, heavy_rx) = channel();
+    let heavy_shared = Arc::clone(app.shared());
+    let heavy_proxy = proxy.clone();
+    let heavy_spawn = std::thread::Builder::new()
+        .name("BAREVoiceJP-ui-heavy".to_string())
+        .spawn(move || heavy_worker(heavy_shared, heavy_proxy, heavy_rx));
+    let mut requested_heavy = 0u64;
+    if let Err(exc) = heavy_spawn {
+        crate::warn!("UI 背景集計スレッドを開始できません: {exc}");
+    } else {
+        request_heavy(&heavy_tx, &mut requested_heavy);
+    }
+    let mut cache = SnapshotCache::default();
+    let mut seen_content_revision = app.shared().content_revision();
 
     let window = match WindowBuilder::new()
         .with_title("BAREVoiceJP — 設定")
@@ -163,6 +289,7 @@ pub(crate) fn run(mut app: App) -> ! {
         Arc::clone(app.shared().visual_state()),
         Arc::clone(&enabled),
         app.shared().preview_state(),
+        app.shared().preview_generation(),
         proxy.clone(),
     ) {
         Ok(overlay) => Some(overlay),
@@ -234,16 +361,22 @@ pub(crate) fn run(mut app: App) -> ! {
             Event::UserEvent(UiEvent::ShowSettings) => {
                 // 開いた直後だけ既定タブへ寄せる。表示中に呼ばれたときは、
                 // ユーザーが選んだタブを維持する。
-                let tab = (!window.is_visible()).then(|| default_tab(&app, &settings));
+                request_heavy(&heavy_tx, &mut requested_heavy);
+                let tab = (!window.is_visible()).then(|| default_tab(&settings, cache.state()));
                 show_window(&window, &webview, tab);
-                push_state(&webview, &app, &settings, &notice);
+                push_state(&webview, &app, &settings, &notice, cache.state());
                 push_level(&webview, &app);
+            }
+            Event::UserEvent(UiEvent::HeavyState { revision, state }) => {
+                if cache.apply(revision, state) && window.is_visible() {
+                    push_state(&webview, &app, &settings, &notice, cache.state());
+                }
             }
             Event::UserEvent(UiEvent::ShowUpdate) => {
                 // 通知やトレイメニューから開いた場合は、更新カードのある
                 // 一般タブへ直接移動する。
                 show_window(&window, &webview, Some("general"));
-                push_state(&webview, &app, &settings, &notice);
+                push_state(&webview, &app, &settings, &notice, cache.state());
                 push_level(&webview, &app);
             }
             Event::UserEvent(UiEvent::OnboardingDone) => {
@@ -258,7 +391,7 @@ pub(crate) fn run(mut app: App) -> ! {
                 }
                 // 初回はモデルが未ダウンロードなので、そのまま「モデル」タブへ誘導する。
                 show_window(&window, &webview, Some("models"));
-                push_state(&webview, &app, &settings, &notice);
+                push_state(&webview, &app, &settings, &notice, cache.state());
                 push_level(&webview, &app);
             }
             Event::UserEvent(UiEvent::Quit) => {
@@ -268,13 +401,14 @@ pub(crate) fn run(mut app: App) -> ! {
             }
             Event::UserEvent(UiEvent::ReloadDictionaries) => {
                 app.reload_dictionaries();
+                request_heavy(&heavy_tx, &mut requested_heavy);
                 set_notice(
                     &mut notice,
                     &mut notice_id,
                     "success",
                     "辞書を再読み込みしました",
                 );
-                push_state(&webview, &app, &settings, &notice);
+                push_state(&webview, &app, &settings, &notice, cache.state());
             }
             Event::UserEvent(UiEvent::ModelsChanged) => {
                 let config = app.shared().snapshot();
@@ -282,23 +416,24 @@ pub(crate) fn run(mut app: App) -> ! {
                 {
                     app.reconfigure();
                 }
-                push_state(&webview, &app, &settings, &notice);
+                request_heavy(&heavy_tx, &mut requested_heavy);
+                push_state(&webview, &app, &settings, &notice, cache.state());
             }
             Event::UserEvent(UiEvent::UpdateChanged) => {
                 sync_update_notification(&app, &mut notified_update);
-                push_state(&webview, &app, &settings, &notice);
+                push_state(&webview, &app, &settings, &notice, cache.state());
             }
             Event::UserEvent(UiEvent::ApplyUpdate) => {
                 // 差し替えスクリプトはこの PID の終了を待っている。
                 // 「適用中」を描画させてから、ワーカー・マイク・トレイを止める。
-                push_state(&webview, &app, &settings, &notice);
+                push_state(&webview, &app, &settings, &notice, cache.state());
                 std::thread::sleep(Duration::from_millis(700));
                 tray::shutdown();
                 app.shutdown();
                 std::process::exit(0);
             }
             Event::UserEvent(UiEvent::Ipc(message)) => {
-                handle_ipc(
+                let invalidates_heavy = handle_ipc(
                     &message,
                     &mut app,
                     &window,
@@ -308,16 +443,24 @@ pub(crate) fn run(mut app: App) -> ! {
                     &mut notice,
                     &mut notice_id,
                 );
-                push_state(&webview, &app, &settings, &notice);
+                if invalidates_heavy {
+                    request_heavy(&heavy_tx, &mut requested_heavy);
+                }
+                push_state(&webview, &app, &settings, &notice, cache.state());
                 push_level(&webview, &app);
             }
             Event::UserEvent(UiEvent::Tick) => {
                 app.poll_hybrid();
+                let content_revision = app.shared().content_revision();
+                if content_revision != seen_content_revision {
+                    seen_content_revision = content_revision;
+                    request_heavy(&heavy_tx, &mut requested_heavy);
+                }
                 if window.is_visible() {
                     push_level(&webview, &app);
                     if last_state.elapsed() >= Duration::from_millis(500) {
                         last_state = Instant::now();
-                        push_state(&webview, &app, &settings, &notice);
+                        push_state(&webview, &app, &settings, &notice, cache.state());
                     }
                 }
             }
@@ -349,13 +492,12 @@ pub(crate) fn run(mut app: App) -> ! {
 /// 設定画面の既定タブを返す。
 ///
 /// モデルが揃っていれば「履歴」を開き、未ダウンロードなら「モデル」へ誘導する。
-fn default_tab(app: &App, settings: &Settings) -> &'static str {
-    let config = app.shared().snapshot();
-    if models::is_installed(&config, &settings.model) {
-        "history"
-    } else {
-        "models"
-    }
+fn default_tab(settings: &Settings, heavy: &HeavySnapshot) -> &'static str {
+    let installed = models::SPECS
+        .iter()
+        .zip(&heavy.models)
+        .any(|(spec, state)| spec.id == settings.model && state.installed);
+    if installed { "history" } else { "models" }
 }
 
 /// 設定画面をフローティングバーの直上へ出し、最前面へ持ってくる。
@@ -506,13 +648,23 @@ fn handle_ipc(
     proxy: &EventLoopProxy<UiEvent>,
     notice: &mut Option<Notice>,
     notice_id: &mut u64,
-) {
+) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(message) else {
-        return;
+        return false;
     };
     let Some(command) = value.get("cmd").and_then(Value::as_str) else {
-        return;
+        return false;
     };
+    let invalidates_heavy = matches!(
+        command,
+        "save_settings"
+            | "download_model"
+            | "delete_model"
+            | "clear_history"
+            | "add_word"
+            | "delete_word"
+            | "reload_dictionaries"
+    );
     match command {
         "save_settings" => save_settings(
             value.get("settings").cloned().unwrap_or(Value::Null),
@@ -539,18 +691,18 @@ fn handle_ipc(
         }
         "download_model" => {
             let Some(id) = value.get("id").and_then(Value::as_str) else {
-                return;
+                return invalidates_heavy;
             };
             if !MODEL_IDS.contains(&id) {
                 set_notice(notice, notice_id, "error", "不明なモデルです");
-                return;
+                return invalidates_heavy;
             }
             let state = models::download_state(id);
             if matches!(
                 state.phase,
                 models::Phase::Downloading | models::Phase::Verifying | models::Phase::Extracting
             ) {
-                return;
+                return invalidates_heavy;
             }
             let proxy = proxy.clone();
             let base_url = app.shared().snapshot().model_base_url;
@@ -561,7 +713,7 @@ fn handle_ipc(
         }
         "delete_model" => {
             let Some(id) = value.get("id").and_then(Value::as_str) else {
-                return;
+                return invalidates_heavy;
             };
             let config = app.shared().snapshot();
             match models::delete(&config, id) {
@@ -580,13 +732,13 @@ fn handle_ipc(
                 .and_then(Value::as_u64)
                 .and_then(|index| usize::try_from(index).ok())
             else {
-                return;
+                return invalidates_heavy;
             };
             let Some(entry) = app.shared().history().into_iter().nth(index) else {
                 set_notice(notice, notice_id, "error", "履歴が見つかりません");
-                return;
+                return invalidates_heavy;
             };
-            match win::clipboard_set(&entry.text) {
+            match app.shared().copy_text_to_clipboard(&entry.text) {
                 Ok(()) => set_notice(notice, notice_id, "success", "履歴をコピーしました"),
                 Err(exc) => set_notice(notice, notice_id, "error", &exc),
             }
@@ -667,6 +819,7 @@ fn handle_ipc(
         }
         _ => {}
     }
+    invalidates_heavy
 }
 
 /// 設定を検証して反映し、マイク・ホットキー・自動起動へ同期する。
@@ -774,8 +927,14 @@ fn push_level(webview: &WebView, app: &App) {
 }
 
 /// 設定・モデル・辞書などの全体状態を JS へ送る。
-fn push_state(webview: &WebView, app: &App, settings: &Settings, notice: &Option<Notice>) {
-    let payload = snapshot(app, settings, notice);
+fn push_state(
+    webview: &WebView,
+    app: &App,
+    settings: &Settings,
+    notice: &Option<Notice>,
+    heavy: &HeavySnapshot,
+) {
+    let payload = snapshot(app, settings, notice, heavy);
     let text = payload
         .to_string()
         .replace('\u{2028}', "\\u2028")
@@ -788,7 +947,12 @@ fn push_state(webview: &WebView, app: &App, settings: &Settings, notice: &Option
 }
 
 /// JS の `apply()` に渡す JSON を組み立てる。
-fn snapshot(app: &App, settings: &Settings, notice: &Option<Notice>) -> Value {
+fn snapshot(
+    app: &App,
+    settings: &Settings,
+    notice: &Option<Notice>,
+    heavy: &HeavySnapshot,
+) -> Value {
     let shared = app.shared();
     let config = shared.snapshot();
     let (engine_ready, engine_building, engine_error) = shared.engine_status();
@@ -797,13 +961,9 @@ fn snapshot(app: &App, settings: &Settings, notice: &Option<Notice>) -> Value {
 
     let model_list = models::SPECS
         .iter()
-        .map(|spec| {
-            let installed = models::is_installed(&config, spec.id);
-            let bytes = if installed {
-                models::installed_bytes(&config.model_dir_for(spec.id))
-            } else {
-                0
-            };
+        .enumerate()
+        .map(|(index, spec)| {
+            let cached = heavy.models.get(index).copied().unwrap_or_default();
             let download = models::download_state(spec.id);
             json!({
                 "id": spec.id,
@@ -813,10 +973,10 @@ fn snapshot(app: &App, settings: &Settings, notice: &Option<Notice>) -> Value {
                 "speed": spec.speed,
                 "accuracy": spec.accuracy,
                 "recommended": spec.recommended,
-                "installed": installed,
-                "directoryExists": models::has_model_dir(&config, spec.id),
-                "installedBytes": bytes,
-                "installedLabel": models::format_bytes(bytes),
+                "installed": cached.installed,
+                "directoryExists": cached.directory_exists,
+                "installedBytes": cached.installed_bytes,
+                "installedLabel": models::format_bytes(cached.installed_bytes),
                 "download": {
                     "phase": match download.phase {
                         models::Phase::Idle => "idle",
@@ -834,28 +994,23 @@ fn snapshot(app: &App, settings: &Settings, notice: &Option<Notice>) -> Value {
         })
         .collect::<Vec<_>>();
 
-    let history = shared.history();
+    let history = &heavy.history;
 
-    let device_list = crate::audio::input_device_list();
-    let default_device = device_list.default_name;
-    let devices = device_list
+    let default_device = heavy.default_device.clone();
+    let devices = heavy
         .devices
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(index, device)| {
             json!({
                 "value": index.to_string(),
-                "label": device.name,
+                "label": &device.name,
                 "isDefault": device.is_default,
             })
         })
         .collect::<Vec<_>>();
 
-    let words = shared
-        .word_entries()
-        .into_iter()
-        .map(|(target, reading)| json!({ "target": target, "reading": reading }))
-        .collect::<Vec<_>>();
+    let words = &heavy.words;
 
     let model_source = if config.model_base_url.trim().is_empty() {
         models::official_source_label().to_string()
@@ -880,7 +1035,7 @@ fn snapshot(app: &App, settings: &Settings, notice: &Option<Notice>) -> Value {
             "building": engine_building,
             "error": engine_error,
             "model": config.model,
-            "hotwords": config.has_hotwords_file(),
+            "hotwords": heavy.hotwords_file,
         },
         "models": model_list,
         "history": history,
@@ -1031,6 +1186,24 @@ mod tests {
             let altered = embedded_page_url(&format!("{html} "));
             assert!(!is_builtin_page(&altered, &embedded));
         }
+    }
+
+    #[test]
+    fn stale_heavy_snapshot_cannot_replace_newer_cache() {
+        let mut cache = SnapshotCache::default();
+        let mut newer = HeavySnapshot::default();
+        newer.history.push(HistoryEntry {
+            time: "2026-12-17 12:00:00".to_string(),
+            text: "newer".to_string(),
+            model: "SenseVoice".to_string(),
+        });
+        assert!(cache.apply(2, newer));
+        assert!(
+            !cache.apply(1, HeavySnapshot::default()),
+            "古い背景結果が採用された"
+        );
+        assert_eq!(cache.state().history.len(), 1);
+        assert_eq!(cache.state().history[0].text, "newer");
     }
 
     #[test]

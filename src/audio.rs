@@ -400,22 +400,74 @@ impl AudioCapture {
     }
 }
 
-/// 要求レートで開ける mono/f32 設定を優先し、無ければ既定設定を使う。
+/// 要求レートで開ける mono/f32 設定を優先し、無ければ対応形式の範囲から選ぶ。
+///
+/// マルチチャンネルは callback でモノラルへダウンミックスするため、
+/// レート・サンプル形式が対応していればチャンネル数が2以上でも使える。
 fn choose_config(device: &cpal::Device, rate: u32) -> Result<cpal::SupportedStreamConfig, String> {
-    if let Ok(ranges) = device.supported_input_configs() {
-        for range in ranges {
-            if range.channels() == 1
-                && range.sample_format() == cpal::SampleFormat::F32
-                && range.min_sample_rate().0 <= rate
-                && rate <= range.max_sample_rate().0
-            {
-                return Ok(range.with_sample_rate(cpal::SampleRate(rate)));
-            }
-        }
+    let ranges: Vec<_> = device
+        .supported_input_configs()
+        .map(|ranges| ranges.collect())
+        .unwrap_or_default();
+    let pick = |exact_rate: bool| {
+        ranges
+            .iter()
+            .filter(|range| supported_sample_format(range.sample_format()))
+            .filter(|range| {
+                !exact_rate
+                    || (range.min_sample_rate().0 <= rate && rate <= range.max_sample_rate().0)
+            })
+            .min_by_key(|range| {
+                (
+                    range.channels() != 1,
+                    format_priority(range.sample_format()),
+                )
+            })
+            .and_then(|range| {
+                let chosen = if exact_rate {
+                    rate
+                } else {
+                    rate.clamp(range.min_sample_rate().0, range.max_sample_rate().0)
+                };
+                range.try_with_sample_rate(cpal::SampleRate(chosen))
+            })
+    };
+    if let Some(config) = pick(true).or_else(|| pick(false)) {
+        return Ok(config);
     }
-    device
+    let default = device
         .default_input_config()
-        .map_err(|exc| format!("入力デバイスの既定設定を取得できません: {exc}"))
+        .map_err(|exc| format!("入力デバイスの既定設定を取得できません: {exc}"))?;
+    if !supported_sample_format(default.sample_format()) {
+        return Err(format!(
+            "入力デバイスの既定サンプル形式 {:?} は未対応です。\
+             対応形式: f32 / i16 / u16 / i32 / f64",
+            default.sample_format()
+        ));
+    }
+    Ok(default)
+}
+
+fn supported_sample_format(format: cpal::SampleFormat) -> bool {
+    matches!(
+        format,
+        cpal::SampleFormat::F32
+            | cpal::SampleFormat::I16
+            | cpal::SampleFormat::U16
+            | cpal::SampleFormat::I32
+            | cpal::SampleFormat::F64
+    )
+}
+
+fn format_priority(format: cpal::SampleFormat) -> u8 {
+    match format {
+        cpal::SampleFormat::F32 => 0,
+        cpal::SampleFormat::I16 => 1,
+        cpal::SampleFormat::U16 => 2,
+        cpal::SampleFormat::I32 => 3,
+        cpal::SampleFormat::F64 => 4,
+        _ => u8::MAX,
+    }
 }
 
 /// 番号または名前の一部から入力デバイスを選ぶ。未指定なら既定デバイス。
@@ -510,6 +562,22 @@ fn build_for_format(
     }
 }
 
+/// 1 フレーム内の全チャンネルを平均してモノラル f32 にする。
+fn downmix_frame<T>(frame: &[T]) -> f32
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    if frame.is_empty() {
+        return 0.0;
+    }
+    let sum: f32 = frame
+        .iter()
+        .map(|sample| <f32 as cpal::Sample>::from_sample(*sample))
+        .sum();
+    sum / frame.len() as f32
+}
+
 /// サンプル型 `T` を f32 に変換し、必要なら出力レートへリサンプルしてリングへ書く。
 fn build_typed<T>(
     device: &cpal::Device,
@@ -543,7 +611,8 @@ where
             mono.reserve(data.len() / channels + 1);
             let mut index = 0;
             while index < data.len() {
-                mono.push(<f32 as cpal::Sample>::from_sample(data[index]));
+                let end = (index + channels).min(data.len());
+                mono.push(downmix_frame(&data[index..end]));
                 index += channels;
             }
             let rms = processor.process(&mut mono, tuning.gain());
@@ -813,6 +882,42 @@ mod tests {
         assert!(quiet[250..].iter().all(|sample| *sample == 0.0));
         let expected = (0.001f32 * 0.001 * 250.0 / 250.0).sqrt();
         assert!((level - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn downmix_frame_averages_all_channels() {
+        assert!((downmix_frame(&[0.2f32, 0.6]) - 0.4).abs() < 1e-6);
+        assert!((downmix_frame(&[-0.5f32, 0.0, 0.5, 1.0]) - 0.25).abs() < 1e-6);
+        assert!((downmix_frame(&[0.75f32]) - 0.75).abs() < 1e-6);
+        assert_eq!(downmix_frame::<f32>(&[]), 0.0);
+    }
+
+    #[test]
+    fn sample_format_policy_matches_typed_builders() {
+        for format in [
+            cpal::SampleFormat::F32,
+            cpal::SampleFormat::I16,
+            cpal::SampleFormat::U16,
+            cpal::SampleFormat::I32,
+            cpal::SampleFormat::F64,
+        ] {
+            assert!(supported_sample_format(format), "{format:?} が除外された");
+        }
+        for format in [
+            cpal::SampleFormat::I8,
+            cpal::SampleFormat::I24,
+            cpal::SampleFormat::I64,
+            cpal::SampleFormat::U8,
+            cpal::SampleFormat::U32,
+            cpal::SampleFormat::U64,
+        ] {
+            assert!(!supported_sample_format(format), "{format:?} が許可された");
+        }
+        assert_eq!(
+            format_priority(cpal::SampleFormat::F32),
+            0,
+            "f32 を最優先にする"
+        );
     }
 
     #[test]
