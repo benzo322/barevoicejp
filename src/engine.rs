@@ -15,12 +15,26 @@ use crate::config::{self, Config};
 /// 超えると末尾の語が欠け始める。境界の取りこぼしを抑えるため 15 秒で
 /// 区切り、長い発話は分割して推論する。
 const MAX_CHUNK_SECONDS: f32 = 15.0;
-/// 分割位置を探す範囲 (秒)。上限の直前だけを走査する。
+/// 静かな区間が見つからない場合に分割位置を探す範囲 (秒)。
 const SPLIT_SEARCH_SECONDS: f32 = 2.0;
 /// 分割位置を探すフレーム長 (秒)。
 const SPLIT_FRAME_SECONDS: f32 = 0.02;
 /// 1 チャンクの最小長 (秒)。短すぎる断片を作らない。
 const MIN_CHUNK_SECONDS: f32 = 5.0;
+/// 静かな区間が無いとき、チャンク間に持たせる重複音声 (秒)。
+const SPLIT_OVERLAP_SECONDS: f32 = 1.0;
+/// 無音とみなすフレーム RMS の相対しきい値 (ピークに対する比)。
+const SILENCE_RELATIVE_RMS: f32 = 0.08;
+/// 無音とみなすフレーム RMS の下限 (デジタル無音付近のノイズ対策)。
+const SILENCE_MIN_RMS: f32 = 0.0005;
+/// 分割点として採用する無音区間の最小長 (フレーム数、20ms フレームで 40ms)。
+const SILENCE_MIN_FRAMES: usize = 2;
+/// 次のチャンクの先頭に残す無音リード (秒)。語頭の立ち上がりを欠かさない。
+const SPLIT_LEAD_SILENCE_SECONDS: f32 = 1.5;
+/// オーバーラップ部分の文字列を重複除去するときの最大文字数。
+const OVERLAP_MERGE_MAX_CHARS: usize = 32;
+/// 前のチャンク末尾に残った語の途中形を捨てて一致を探す最大文字数。
+const OVERLAP_MERGE_MAX_SKIP_CHARS: usize = 8;
 
 // ---------------------------------------------------------------------------
 // C-API 構造体 (フィールド順は c-api.h と完全に一致させる)
@@ -373,11 +387,21 @@ impl Engine {
         let mut text = String::new();
         let mut start = 0;
         let mut chunks = 0;
+        let mut merge_overlap = false;
         while start < samples.len() {
-            let end = chunk_end(samples, start, max_samples, sample_rate);
-            append_transcript(&mut text, &self.transcribe_once(&samples[start..end]));
-            start = end;
+            let boundary = chunk_boundary(samples, start, max_samples, sample_rate);
+            let part = self.transcribe_once(&samples[start..boundary.end]);
+            if merge_overlap {
+                merge_overlap_transcript(&mut text, &part);
+            } else {
+                append_transcript(&mut text, &part);
+            }
             chunks += 1;
+            if boundary.end >= samples.len() {
+                break;
+            }
+            start = boundary.next_start;
+            merge_overlap = boundary.overlap_speech;
         }
         crate::debug!(
             "長い音声を {chunks} 分割して推論 ({:.1} 秒)",
@@ -574,25 +598,105 @@ impl Engine {
     }
 }
 
-/// `start` から始まるチャンクの終端を返す。
+/// チャンク境界。`end` まで推論し、続きがあれば `next_start` から始める。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChunkBoundary {
+    end: usize,
+    next_start: usize,
+    /// 次のチャンクが前のチャンクと発話音声を重ねているか。
+    overlap_speech: bool,
+}
+
+/// `start` から始まるチャンクの終端と次の開始位置を返す。
 ///
-/// 残りが [`MAX_CHUNK_SECONDS`] 以下なら末尾まで。超える場合は上限の直前
-/// [`SPLIT_SEARCH_SECONDS`] 秒から RMS 最小のフレームを探し、その中央で切る。
-/// 静かな場所が無ければ上限で切る。
-fn chunk_end(samples: &[f32], start: usize, max_samples: usize, sample_rate: usize) -> usize {
+/// 残りが [`MAX_CHUNK_SECONDS`] 以下なら末尾まで。超える場合は
+/// `[MIN_CHUNK_SECONDS, MAX_CHUNK_SECONDS]` 全体から静かな無音区間を探し、
+/// その中央で切る (話し言葉の途中を切りにくくする)。静かな区間が無ければ
+/// 上限直前 [`SPLIT_SEARCH_SECONDS`] 秒の RMS 最小フレームで切り、
+/// [`SPLIT_OVERLAP_SECONDS`] 秒重ねて認識結果を重複除去しながら結合する。
+fn chunk_boundary(
+    samples: &[f32],
+    start: usize,
+    max_samples: usize,
+    sample_rate: usize,
+) -> ChunkBoundary {
     let limit = (start + max_samples).min(samples.len());
     if limit >= samples.len() {
-        return samples.len();
+        return ChunkBoundary {
+            end: samples.len(),
+            next_start: samples.len(),
+            overlap_speech: false,
+        };
     }
 
-    let search = (sample_rate as f32 * SPLIT_SEARCH_SECONDS) as usize;
     let min_chunk = (sample_rate as f32 * MIN_CHUNK_SECONDS) as usize;
     let frame = ((sample_rate as f32 * SPLIT_FRAME_SECONDS) as usize).max(1);
-    let from = start + max_samples.saturating_sub(search).max(min_chunk);
+    let from = start + min_chunk;
 
-    let mut best = limit;
-    let mut best_rms = f32::MAX;
+    let mut rms_values = Vec::new();
     let mut pos = from;
+    while pos + frame <= limit {
+        let energy = samples[pos..pos + frame]
+            .iter()
+            .map(|sample| sample * sample)
+            .sum::<f32>();
+        rms_values.push((energy / frame as f32).sqrt());
+        pos += frame;
+    }
+    if rms_values.is_empty() {
+        return ChunkBoundary {
+            end: limit,
+            next_start: limit.saturating_sub(frame).max(start + 1),
+            overlap_speech: false,
+        };
+    }
+    let peak_rms = rms_values.iter().copied().fold(0.0f32, f32::max);
+    let silence_threshold = (peak_rms * SILENCE_RELATIVE_RMS).max(SILENCE_MIN_RMS);
+
+    // 最も長い静かな区間を優先する。同じ長さなら後ろ (上限に近い側) を選び、
+    // なるべくチャンクを長く保つ。発話間の長い無音を短い語間の隙間より優先する。
+    let mut silent_run: Option<(usize, usize)> = None;
+    let mut run_start: Option<usize> = None;
+    for (index, rms) in rms_values.iter().enumerate() {
+        if *rms <= silence_threshold {
+            run_start.get_or_insert(index);
+        } else if let Some(begin) = run_start.take() {
+            let length = index - begin;
+            if length >= SILENCE_MIN_FRAMES && silent_run.is_none_or(|(_, best)| length >= best) {
+                silent_run = Some((begin, length));
+            }
+        }
+    }
+    if let Some(begin) = run_start {
+        let length = rms_values.len() - begin;
+        if length >= SILENCE_MIN_FRAMES && silent_run.is_none_or(|(_, best)| length >= best) {
+            silent_run = Some((begin, length));
+        }
+    }
+
+    if let Some((begin, length)) = silent_run {
+        let run_start_samples = from + begin * frame;
+        let run_end_samples = (from + (begin + length) * frame).min(limit);
+        // 次の発話の頭を欠かさないよう、終わり際から最大 1.5 秒だけ無音を
+        // 次のチャンクへ残す。長大な無音を丸ごと持ち越さない。
+        let lead_silence = (sample_rate as f32 * SPLIT_LEAD_SILENCE_SECONDS) as usize;
+        let cut = run_end_samples
+            .saturating_sub(lead_silence.min(run_end_samples - run_start_samples))
+            .max(run_start_samples);
+        return ChunkBoundary {
+            end: cut,
+            next_start: cut,
+            overlap_speech: false,
+        };
+    }
+
+    // 無音らしい区間が無い: 従来どおり上限直前の最も静かなフレームで切り、
+    // 前後を重ねて語の取りこぼしを防ぐ。
+    let search = (sample_rate as f32 * SPLIT_SEARCH_SECONDS) as usize;
+    let fallback_from = start + max_samples.saturating_sub(search).max(min_chunk);
+    let mut best_end = limit;
+    let mut best_rms = f32::MAX;
+    let mut pos = fallback_from;
     while pos + frame <= limit {
         let energy = samples[pos..pos + frame]
             .iter()
@@ -601,11 +705,51 @@ fn chunk_end(samples: &[f32], start: usize, max_samples: usize, sample_rate: usi
         let rms = (energy / frame as f32).sqrt();
         if rms < best_rms {
             best_rms = rms;
-            best = pos + frame / 2;
+            best_end = pos + frame / 2;
         }
         pos += frame;
     }
-    best.max(start + min_chunk).min(limit)
+    let end = best_end.max(start + min_chunk).min(limit);
+    let overlap = (sample_rate as f32 * SPLIT_OVERLAP_SECONDS) as usize;
+    let next_start = end.saturating_sub(overlap).max(start + 1);
+    ChunkBoundary {
+        end,
+        next_start,
+        overlap_speech: next_start < end,
+    }
+}
+
+/// オーバーラップしたチャンクの末尾と先頭の重複文字を除去して結合する。
+///
+/// 完全一致する最長の接尾辞/接頭辞 (2 文字以上) を 1 個だけ残す。一致
+/// しなければ通常のチャンク結合へフォールバックする。
+fn merge_overlap_transcript(out: &mut String, part: &str) {
+    let part = part.trim();
+    if part.is_empty() {
+        return;
+    }
+    if out.is_empty() {
+        out.push_str(part);
+        return;
+    }
+    let out_chars: Vec<char> = out.chars().collect();
+    let part_chars: Vec<char> = part.chars().collect();
+    let max_chars = OVERLAP_MERGE_MAX_CHARS
+        .min(out_chars.len())
+        .min(part_chars.len());
+    for length in (2..=max_chars).rev() {
+        let max_skip = OVERLAP_MERGE_MAX_SKIP_CHARS.min(out_chars.len() - length);
+        for skip in 0..=max_skip {
+            let end = out_chars.len() - skip;
+            if out_chars[end - length..end] == part_chars[..length] {
+                let mut merged: Vec<char> = out_chars[..end].to_vec();
+                merged.extend_from_slice(&part_chars[length..]);
+                *out = merged.into_iter().collect();
+                return;
+            }
+        }
+    }
+    append_transcript(out, part);
 }
 
 /// チャンクの認識結果を連結する。
@@ -984,22 +1128,72 @@ mod tests {
     }
 
     #[test]
-    fn long_audio_splits_at_quiet_frame() {
+    fn long_audio_splits_at_silent_run_anywhere_in_window() {
         let rate = 16_000;
         let max = rate * 15;
-        // 13.0〜13.2 秒だけ無音にした 40 秒の音声。
+        // 10.0〜10.3 秒の静かな区間を [5, 15] 秒の探索範囲で見つける。
         let mut samples = vec![0.1f32; rate * 40];
-        let gap = rate * 13;
-        samples[gap..gap + rate / 5].fill(0.0);
+        let gap_start = rate * 10;
+        let gap_len = rate * 3 / 10;
+        samples[gap_start..gap_start + gap_len].fill(0.0);
 
-        let end = chunk_end(&samples, 0, max, rate);
-        assert!((gap..gap + rate / 5).contains(&end), "end={end}");
-        assert!(end <= max);
+        let boundary = chunk_boundary(&samples, 0, max, rate);
+        assert!(
+            (gap_start..=gap_start + gap_len).contains(&boundary.end),
+            "boundary={boundary:?}"
+        );
+        assert!(!boundary.overlap_speech, "無音で切れたら重複不要");
+        assert_eq!(boundary.next_start, boundary.end);
+        assert!(boundary.end <= max);
 
-        let next = chunk_end(&samples, end, max, rate);
-        assert!(next > end);
-        assert!(next - end <= max);
-        assert!(next <= samples.len());
+        // 同じ長さの静かな区間が複数あるときは、上限に近い後ろ側を優先する。
+        let mut multiple = samples.clone();
+        let later = rate * 13;
+        multiple[later..later + gap_len].fill(0.0);
+        let boundary = chunk_boundary(&multiple, 0, max, rate);
+        assert!((later..=later + gap_len).contains(&boundary.end));
+
+        // より長い静かな区間があれば、そちらを優先する。
+        let mut longest = samples.clone();
+        let early = rate * 8;
+        let early_len = rate / 2;
+        longest[early..early + early_len].fill(0.0);
+        let boundary = chunk_boundary(&longest, 0, max, rate);
+        assert!((early..=early + early_len).contains(&boundary.end));
+
+        let next = chunk_boundary(&samples, boundary.end, max, rate);
+        assert!(next.end > boundary.end);
+        assert!(next.end - boundary.end <= max);
+        assert!(next.end <= samples.len());
+    }
+
+    #[test]
+    fn long_audio_without_silence_overlaps_and_merges() {
+        let rate = 16_000;
+        let max = rate * 15;
+        // 全フレームが同じ音量で無音区間が無い 40 秒の音声。
+        let samples = vec![0.1f32; rate * 40];
+        let boundary = chunk_boundary(&samples, 0, max, rate);
+        assert!(boundary.end <= max);
+        assert!(boundary.next_start < boundary.end, "重複区間が無い");
+        assert!(boundary.overlap_speech);
+        assert!(boundary.end - boundary.next_start >= rate - 10);
+    }
+
+    #[test]
+    fn overlap_transcript_deduplicates_prefix() {
+        let mut text = String::from("今日は会議");
+        merge_overlap_transcript(&mut text, "会議です");
+        assert_eq!(text, "今日は会議です");
+
+        // 前のチャンクが語の途中形を余分に吐いていても、重なりを拾って捨てる。
+        let mut text = String::from("今日は会議だ");
+        merge_overlap_transcript(&mut text, "会議です");
+        assert_eq!(text, "今日は会議です");
+
+        let mut text = String::from("今日は");
+        merge_overlap_transcript(&mut text, "会議です");
+        assert_eq!(text, "今日は 会議です");
     }
 
     #[test]
@@ -1146,6 +1340,70 @@ mod tests {
         assert!(encoder.ends_with("encoder.onnx"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "実モデルと sherpa-onnx DLL が必要"]
+    fn long_audio_keeps_words_across_chunks() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = root.join("models/sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01");
+        if !dir.is_dir() {
+            eprintln!("ReazonSpeech モデルが無いためスキップ: {}", dir.display());
+            return;
+        }
+        let config = Config {
+            model: "reazonspeech".to_string(),
+            model_dir_override: Some(dir.clone()),
+            num_threads: 4,
+            ..Config::default()
+        };
+        let engine = Engine::build(&config).expect("engine");
+        let load = |name: &str| -> Vec<f32> {
+            parse_wav(&fs::read(dir.join("test_wavs").join(name)).expect("wav"))
+        };
+        let w1 = load("1.wav");
+        let w2 = load("2.wav");
+        let w4 = load("4.wav");
+        let w5 = load("5.wav");
+        let mut with_gap = w1.clone();
+        with_gap.extend(std::iter::repeat_n(0.0f32, 16_000 * 4));
+        with_gap.extend_from_slice(&w2);
+
+        let cases: Vec<(&str, Vec<f32>, Vec<&str>)> = vec![
+            (
+                "1+2",
+                [&w1[..], &w2[..]].concat(),
+                vec!["気象庁", "交通への影響", "落雪", "呼びかけ", "おじいさん"],
+            ),
+            (
+                "2+1",
+                [&w2[..], &w1[..]].concat(),
+                vec!["気象庁", "交通への影響", "落雪", "呼びかけ", "おじいさん"],
+            ),
+            (
+                "1+4s+2",
+                with_gap,
+                vec!["気象庁", "交通への影響", "落雪", "呼びかけ", "おじいさん"],
+            ),
+            (
+                "4+5",
+                [&w4[..], &w5[..]].concat(),
+                vec!["打ち上げ", "百億円", "風で舞い", "看板", "持ち主"],
+            ),
+        ];
+        for (name, samples, required) in cases {
+            let text = engine.transcribe(&samples);
+            eprintln!("CASE {name}: {text}");
+            for phrase in required {
+                assert!(text.contains(phrase), "{name}: {phrase:?} が欠落: {text:?}");
+            }
+            if name != "4+5" {
+                assert!(
+                    text.contains("はやく") || text.contains("早く"),
+                    "{name}: 語頭が欠落: {text:?}"
+                );
+            }
+        }
     }
 
     fn parse_wav(bytes: &[u8]) -> Vec<f32> {
