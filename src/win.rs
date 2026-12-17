@@ -955,14 +955,22 @@ mod tests {
     /// がある場合だけ戻す（非テキスト内容を空文字で上書きしない）。
     #[test]
     fn writes_clipboard_with_owner_window() {
-        let original = clipboard_get_text_snapshot();
+        let original = match clipboard_get_text_snapshot() {
+            Ok(original) => original,
+            Err(exc) => {
+                // 他のアプリがクリップボードを開いている・ロック画面中など、
+                // OS 全体のクリップボードが利用できない環境では検証できない。
+                eprintln!("クリップボードを利用できないためテストをスキップ: {exc}");
+                return;
+            }
+        };
         let marker = format!("BAREVoiceJP clipboard test {}", std::process::id());
         clipboard_set(&marker).expect("クリップボードへ書き込めること");
         assert_eq!(
             clipboard_get_text_snapshot().expect("クリップボードを読み取れること"),
             Some(marker)
         );
-        if let Some(original) = original.expect("退避")
+        if let Some(original) = original
             && let Err(exc) = clipboard_set(&original)
         {
             eprintln!("クリップボードを復元できません: {exc}");

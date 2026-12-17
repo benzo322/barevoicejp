@@ -254,6 +254,16 @@ impl Vad {
             }
         }
     }
+
+    /// 次の発話ストリームを受け付けられるよう内部状態をリセットする。
+    pub(crate) fn reset(&self) {
+        if let Ok(api) = crate::dll::vad_api() {
+            // SAFETY: self.0 は有効な VAD。
+            unsafe {
+                (api.reset)(self.0);
+            }
+        }
+    }
 }
 
 impl Drop for Vad {

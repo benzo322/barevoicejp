@@ -993,6 +993,9 @@ impl App {
 /// その待ち時間を抑える。)
 fn worker_loop(shared: Arc<Shared>, mut engine: Option<Engine>, rx: Receiver<Job>) {
     let mut preview: Option<PreviewSession> = None;
+    // VAD セッションは発話をまたいで再利用し、provider / sample_rate が
+    // 変わったときだけ作り直す。
+    let mut vad_pool: Option<CachedVad> = None;
     loop {
         let job = match preview.as_ref() {
             Some(session) => {
@@ -1012,7 +1015,8 @@ fn worker_loop(shared: Arc<Shared>, mut engine: Option<Engine>, rx: Receiver<Job
         match job {
             Some(Job::Shutdown) => break,
             Some(Job::Reconfigure) => {
-                if preview.take().is_some() {
+                if let Some(session) = preview.take() {
+                    release_preview(Some(session), &mut vad_pool);
                     debug!("ライブプレビューを中断してエンジンを再初期化します");
                 }
                 shared.clear_preview();
@@ -1022,7 +1026,8 @@ fn worker_loop(shared: Arc<Shared>, mut engine: Option<Engine>, rx: Receiver<Job
             }
             Some(Job::PreviewStart { start_sample }) => {
                 shared.clear_preview();
-                preview = start_preview(&shared, engine.as_ref(), start_sample);
+                release_preview(preview.take(), &mut vad_pool);
+                preview = start_preview(&shared, engine.as_ref(), start_sample, &mut vad_pool);
             }
             Some(Job::PreviewStop) => {
                 shared.clear_preview();
@@ -1031,6 +1036,7 @@ fn worker_loop(shared: Arc<Shared>, mut engine: Option<Engine>, rx: Receiver<Job
                         "ライブプレビューを終了 (プレビュー推論 {} 回)",
                         session.decodes
                     );
+                    release_preview(Some(session), &mut vad_pool);
                 }
             }
             Some(Job::CheckDictionaries) => shared.reload_if_changed(),
@@ -1041,6 +1047,7 @@ fn worker_loop(shared: Arc<Shared>, mut engine: Option<Engine>, rx: Receiver<Job
                         "ライブプレビュー: キー離しで中断 (プレビュー推論 {} 回) → 最終推論へ",
                         session.decodes
                     );
+                    release_preview(Some(session), &mut vad_pool);
                 }
                 match engine.as_ref() {
                     Some(engine) => process(engine, &shared, &item),
@@ -1060,16 +1067,39 @@ fn worker_loop(shared: Arc<Shared>, mut engine: Option<Engine>, rx: Receiver<Job
                 };
                 if !keep {
                     shared.clear_preview();
-                    preview = None;
+                    release_preview(preview.take(), &mut vad_pool);
                 }
             }
         }
     }
 }
 
+/// VAD を再生成するかどうかを決める設定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VadKey {
+    provider: String,
+    sample_rate: u32,
+}
+
+impl VadKey {
+    fn from_config(config: &Config) -> Self {
+        Self {
+            provider: config.provider.clone(),
+            sample_rate: config.sample_rate,
+        }
+    }
+}
+
+/// 発話をまたいで保持する VAD ハンドル。
+struct CachedVad {
+    key: VadKey,
+    vad: Vad,
+}
+
 /// ライブプレビューの 1 セッション。
 struct PreviewSession {
     vad: Vad,
+    vad_key: VadKey,
     /// VAD に最初に渡したサンプルのリングバッファ上の絶対位置。
     base_sample: u64,
     /// VAD へ渡し終えた位置。
@@ -1087,12 +1117,15 @@ struct PreviewSession {
     last: Option<PreviewSnapshot>,
     /// プレビュー推論の回数。
     decodes: u32,
+    /// 直近のプレビュー推論時間 (ms) の指数移動平均。
+    infer_ema_ms: f64,
 }
 
 impl PreviewSession {
-    fn new(vad: Vad, start_sample: u64) -> Self {
+    fn new(vad: Vad, vad_key: VadKey, start_sample: u64) -> Self {
         Self {
             vad,
+            vad_key,
             base_sample: start_sample,
             fed_sample: start_sample,
             segment_start: start_sample,
@@ -1102,7 +1135,24 @@ impl PreviewSession {
             finalized: String::new(),
             last: None,
             decodes: 0,
+            infer_ema_ms: 0.0,
         }
+    }
+
+    fn record_infer(&mut self, infer_ms: f64) {
+        if self.infer_ema_ms <= 0.0 {
+            self.infer_ema_ms = infer_ms;
+        } else {
+            self.infer_ema_ms = self.infer_ema_ms * 0.65 + infer_ms * 0.35;
+        }
+    }
+}
+
+/// 終了したセッションの VAD を次の発話用に保管する。
+fn release_preview(session: Option<PreviewSession>, pool: &mut Option<CachedVad>) {
+    if let Some(session) = session {
+        let PreviewSession { vad, vad_key, .. } = session;
+        *pool = Some(CachedVad { key: vad_key, vad });
     }
 }
 
@@ -1111,6 +1161,7 @@ fn start_preview(
     shared: &Shared,
     engine: Option<&Engine>,
     start_sample: u64,
+    vad_pool: &mut Option<CachedVad>,
 ) -> Option<PreviewSession> {
     let config = shared.snapshot();
     if !config.live_preview {
@@ -1127,20 +1178,63 @@ fn start_preview(
         debug!("ライブプレビューを開始できません (推論エンジン未準備)");
         return None;
     }
-    match Vad::create(&config) {
+    let key = VadKey::from_config(&config);
+    let cached = match vad_pool.take() {
+        Some(cached) if cached.key == key => Some(cached.vad),
+        _ => None,
+    };
+    let vad = match cached {
+        Some(vad) => {
+            vad.reset();
+            debug!("VAD セッションを再利用します");
+            Ok(vad)
+        }
+        None => Vad::create(&config),
+    };
+    match vad {
         Ok(vad) => {
             info!(
                 "ライブプレビュー開始 ({} Hz, 無音 {} ms で区間確定)",
                 config.sample_rate,
                 (crate::vad::MIN_SILENCE_SECONDS as f64 * config::MS_PER_SECOND_F64) as u32
             );
-            Some(PreviewSession::new(vad, start_sample))
+            Some(PreviewSession::new(vad, key, start_sample))
         }
         Err(exc) => {
             warn!("ライブプレビューを開始できません: {exc}");
             None
         }
     }
+}
+
+fn infer_ceil_ms(infer_ms: f64) -> u64 {
+    if infer_ms.is_finite() && infer_ms > 0.0 {
+        infer_ms.ceil() as u64
+    } else {
+        0
+    }
+}
+
+/// 推論が遅いほど未確定区間の上限を短くし、再推論の計算量を抑える。
+fn adaptive_partial_window_seconds(infer_ms: f64, max_seconds: f32) -> f32 {
+    if !infer_ms.is_finite() || infer_ms <= config::PREVIEW_INFER_BUDGET_MS {
+        return max_seconds;
+    }
+    let scale = (config::PREVIEW_INFER_BUDGET_MS / infer_ms).clamp(0.0, 1.0) as f32;
+    let min_seconds = config::PREVIEW_MIN_PARTIAL_SECONDS.min(max_seconds);
+    (max_seconds * scale).clamp(min_seconds, max_seconds)
+}
+
+/// 前回の推論時間に応じて次の部分推論までの間隔を広げる。
+fn adaptive_preview_interval_ms(infer_ms: f64) -> u64 {
+    config::PREVIEW_INTERVAL_MS
+        .max(infer_ceil_ms(infer_ms).saturating_add(config::PREVIEW_INFER_COOLDOWN_MS))
+}
+
+/// 推論時間に見合うだけの新規音声が届くまで部分推論を待つ。
+fn partial_min_new_samples(sample_rate: u32, infer_ms: f64) -> u64 {
+    let required_ms = config::PREVIEW_MIN_NEW_AUDIO_MS.max(infer_ceil_ms(infer_ms));
+    (u64::from(sample_rate) * required_ms / config::MS_PER_SECOND).max(1)
 }
 
 /// 1 ティック分のプレビュー更新。継続するなら `true`。
@@ -1160,23 +1254,28 @@ fn preview_tick(session: &mut PreviewSession, engine: &Engine, shared: &Shared) 
 
     feed_vad(session, &shared.ring, position);
 
-    // 無音が来ないまま区間が長引いた場合の安全弁。推論時間を有界にする。
-    let max_samples = (config.sample_rate as f32 * config::PREVIEW_MAX_SECONDS) as u64;
+    // 無音が来ないまま区間が長引いた場合の安全弁。推論が遅いときは
+    // 未確定区間の上限を縮め、確定済み VAD セグメント中心の更新へ寄せる。
+    let window_seconds =
+        adaptive_partial_window_seconds(session.infer_ema_ms, config::PREVIEW_MAX_SECONDS);
+    let max_samples = (config.sample_rate as f32 * window_seconds) as u64;
     if session.vad.detected() && position.saturating_sub(session.segment_start) > max_samples {
         debug!(
-            "ライブプレビュー: 区間が {:.0} 秒を超えたため強制確定",
-            config::PREVIEW_MAX_SECONDS
+            "ライブプレビュー: 区間が {:.1} 秒を超えたため強制確定",
+            window_seconds
         );
         session.vad.flush();
     }
 
-    finalize_segments(session, engine, shared, &config, &shared.ring);
+    let finalized = finalize_segments(session, engine, shared, &config, &shared.ring);
 
-    // 未確定区間の先頭から、今届いているところまでを再推論する。
-    // 新しい音声が届いていないティックは同じ結果になるので飛ばす。
-    if session.vad.detected()
+    // 未確定プレフィックスの再デコードは、確定セグメントを処理したティック
+    // では行わず、推論時間に見合う新規音声が届いたときだけ実行する。
+    let min_new_samples = partial_min_new_samples(config.sample_rate, session.infer_ema_ms);
+    if !finalized
+        && session.vad.detected()
         && position > session.segment_start
-        && position > session.last_decode_end
+        && position.saturating_sub(session.last_decode_end) >= min_new_samples
     {
         let audio = {
             let ring = lock(&shared.ring);
@@ -1185,10 +1284,18 @@ fn preview_tick(session: &mut PreviewSession, engine: &Engine, shared: &Shared) 
         // 短すぎる断片はノイズや無音なので推論しない (約 200ms)。
         let min_samples = (config.sample_rate / 5) as usize;
         if audio.len() >= min_samples {
+            let prepared = crate::audio::trim_and_pad(
+                &audio,
+                config.sample_rate,
+                config::TRIM_FRAME_MS,
+                config::INFERENCE_PAD_MS,
+                config::TRIM_SILENCE_RMS_THRESHOLD,
+            );
             let started = Instant::now();
-            let raw = engine.transcribe(&audio);
+            let raw = engine.transcribe(&prepared);
             let infer_ms = started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
             session.decodes += 1;
+            session.record_infer(infer_ms);
             let hypothesis = format_preview(shared, &raw);
             let partial = session.agreement.update(&hypothesis);
             publish_preview(session, shared, &config, partial, infer_ms);
@@ -1196,9 +1303,9 @@ fn preview_tick(session: &mut PreviewSession, engine: &Engine, shared: &Shared) 
         }
     }
 
-    // 推論時間を含めて約 190ms 周期になるよう、ティック開始時刻を基準にする。
-    // 推論が間隔を超えた場合も次回は即座に走り、常に最新音声へ追従する。
-    session.next_tick = tick_started + Duration::from_millis(config::PREVIEW_INTERVAL_MS);
+    // 推論が遅い場合は間隔を広げ、ワーカーが最終推論を待たせ続けないようにする。
+    session.next_tick =
+        tick_started + Duration::from_millis(adaptive_preview_interval_ms(session.infer_ema_ms));
     true
 }
 
@@ -1227,7 +1334,8 @@ fn finalize_segments(
     shared: &Shared,
     config: &Config,
     ring: &Arc<Mutex<RingBuffer>>,
-) {
+) -> bool {
+    let mut decoded = false;
     while let Some(segment) = session.vad.next_segment() {
         let samples = segment.samples();
         if samples.is_empty() {
@@ -1255,10 +1363,19 @@ fn finalize_segments(
         };
         let audio: &[f32] = if window.is_empty() { samples } else { &window };
         let seconds = audio.len() as f64 / config.sample_rate as f64;
+        let prepared = crate::audio::trim_and_pad(
+            audio,
+            config.sample_rate,
+            config::TRIM_FRAME_MS,
+            config::INFERENCE_PAD_MS,
+            config::TRIM_SILENCE_RMS_THRESHOLD,
+        );
         let started = Instant::now();
-        let raw = engine.transcribe(audio);
+        let raw = engine.transcribe(&prepared);
         let infer_ms = started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
         session.decodes += 1;
+        session.record_infer(infer_ms);
+        decoded = true;
         let text = format_preview(shared, &raw);
         let chars = text.chars().count();
         if !text.is_empty() {
@@ -1291,6 +1408,7 @@ fn finalize_segments(
             );
         }
     }
+    decoded
 }
 
 /// 確定済み + 今回の LocalAgreement をまとめ、変化があればログへ出す。
@@ -1359,7 +1477,7 @@ fn process(engine: &Engine, shared: &Shared, item: &Utterance) {
         thread::sleep(Duration::from_millis(config::WORKER_POLL_INTERVAL_MS));
     }
 
-    let mut audio = {
+    let audio = {
         let ring = lock(&shared.ring);
         ring.read(item.start_sample, item.end_sample)
     };
@@ -1374,19 +1492,7 @@ fn process(engine: &Engine, shared: &Shared, item: &Utterance) {
         debug!("オーディオ xruns: {xruns}");
     }
 
-    if config.highpass {
-        let started = Instant::now();
-        crate::audio::highpass(
-            &mut audio,
-            config.sample_rate as f64,
-            config::HIGHPASS_CUTOFF_HZ,
-        );
-        debug!(
-            "前処理時間: {:.1} ms",
-            started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64
-        );
-    }
-
+    let captured_seconds = audio.len() as f64 / config.sample_rate as f64;
     let peak = audio
         .iter()
         .fold(0.0f32, |acc, sample| acc.max(sample.abs()));
@@ -1394,16 +1500,20 @@ fn process(engine: &Engine, shared: &Shared, item: &Utterance) {
         warn!("マイク入力がほぼ無音です (デバイス設定を確認してください)");
     }
 
+    let audio = crate::audio::trim_and_pad(
+        &audio,
+        config.sample_rate,
+        config::TRIM_FRAME_MS,
+        config::INFERENCE_PAD_MS,
+        config::TRIM_SILENCE_RMS_THRESHOLD,
+    );
     let started = Instant::now();
     let raw_text = engine.transcribe(&audio);
     let infer_ms = started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
     let rms = (audio.iter().map(|sample| sample * sample).sum::<f32>() / audio.len() as f32).sqrt();
     info!(
         "推論時間: {:.1} ms (モデル={}, 音声 {:.2} 秒, RMS {:.4})",
-        infer_ms,
-        config.model,
-        audio.len() as f64 / config.sample_rate as f64,
-        rms
+        infer_ms, config.model, captured_seconds, rms
     );
     // 認識結果そのものはログへ残さない (音声内容の漏えいを防ぐ)。
     debug!("生の認識結果: {} 文字", raw_text.chars().count());
@@ -1518,6 +1628,52 @@ fn paste(
 mod tests {
     use super::*;
 
+    #[test]
+    fn adaptive_preview_window_shrinks_with_inference_time() {
+        let max = 10.0f32;
+        assert!((adaptive_partial_window_seconds(0.0, max) - max).abs() < 1e-6);
+        assert!((adaptive_partial_window_seconds(140.0, max) - max).abs() < 1e-6);
+        assert!((adaptive_partial_window_seconds(280.0, max) - 5.0).abs() < 1e-6);
+        assert!(
+            (adaptive_partial_window_seconds(1_000.0, max) - config::PREVIEW_MIN_PARTIAL_SECONDS)
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn preview_interval_and_new_audio_scale_with_inference_time() {
+        assert_eq!(
+            adaptive_preview_interval_ms(0.0),
+            config::PREVIEW_INTERVAL_MS
+        );
+        assert_eq!(
+            adaptive_preview_interval_ms(100.0),
+            config::PREVIEW_INTERVAL_MS
+        );
+        assert_eq!(
+            adaptive_preview_interval_ms(300.0),
+            300 + config::PREVIEW_INFER_COOLDOWN_MS
+        );
+        assert_eq!(partial_min_new_samples(16_000, 0.0), 1_600);
+        assert_eq!(partial_min_new_samples(16_000, 300.0), 4_800);
+    }
+
+    #[test]
+    fn vad_key_changes_only_for_stream_layout_settings() {
+        let mut config = Config::default();
+        let base = VadKey::from_config(&config);
+        config.num_threads = config::MAX_NUM_THREADS;
+        assert_eq!(base, VadKey::from_config(&config));
+        config.provider = "directml".to_string();
+        assert_ne!(base, VadKey::from_config(&config));
+        let config = Config {
+            sample_rate: 24_000,
+            ..Config::default()
+        };
+        assert_ne!(base, VadKey::from_config(&config));
+    }
+
     /// 実モデルと VAD で、部分推論 → フレーズ確定まで進むこと。
     ///
     /// `target/<profile>/deps/` に同梱 DLL を置き、`--ignored` で実行する。
@@ -1552,7 +1708,7 @@ mod tests {
         );
         let vad = Vad::create_with_model(&config, &root.join("assets/silero_vad.onnx"))
             .expect("VAD を初期化");
-        let mut session = PreviewSession::new(vad, 0);
+        let mut session = PreviewSession::new(vad, VadKey::from_config(&config), 0);
 
         // 100ms ずつ音声を積み、約 190ms ごとに再推論する。
         let block = 1_600;

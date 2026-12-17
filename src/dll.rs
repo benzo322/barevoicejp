@@ -146,6 +146,7 @@ pub(crate) struct VadApi {
     pub(crate) front: unsafe extern "C" fn(*const c_void) -> *const c_void,
     pub(crate) pop: unsafe extern "C" fn(*const c_void),
     pub(crate) flush: unsafe extern "C" fn(*const c_void),
+    pub(crate) reset: unsafe extern "C" fn(*const c_void),
     pub(crate) destroy_segment: unsafe extern "C" fn(*const c_void),
 }
 
@@ -163,6 +164,7 @@ static VAD_API: LazyLock<Result<VadApi, String>> = LazyLock::new(|| {
             front: symbol(sherpa, b"SherpaOnnxVoiceActivityDetectorFront\0")?,
             pop: symbol(sherpa, b"SherpaOnnxVoiceActivityDetectorPop\0")?,
             flush: symbol(sherpa, b"SherpaOnnxVoiceActivityDetectorFlush\0")?,
+            reset: symbol(sherpa, b"SherpaOnnxVoiceActivityDetectorReset\0")?,
             destroy_segment: symbol(sherpa, b"SherpaOnnxDestroySpeechSegment\0")?,
         })
     }

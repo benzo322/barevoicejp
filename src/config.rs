@@ -48,11 +48,25 @@ pub(crate) const HAAS_FEATURE_DIM: i32 = 128;
 pub(crate) const MAX_ACTIVE_PATHS: i32 = 4;
 /// これ未満のピーク振幅は無音とみなす。
 pub(crate) const SILENCE_PEAK_THRESHOLD: f32 = 1e-4;
+/// 推論前トリミングで無音とみなすフレーム長 (ms)。
+pub(crate) const TRIM_FRAME_MS: u32 = 10;
+/// 推論前トリミングの RMS しきい値 (-66 dB 相当)。
+pub(crate) const TRIM_SILENCE_RMS_THRESHOLD: f32 = 5.0e-4;
+/// 語頭・語尾の欠落を防ぐため、推論入力の前後に足す無音 (ms)。
+pub(crate) const INFERENCE_PAD_MS: u32 = 150;
 /// ハイパスフィルタのカットオフ周波数 (Hz)。
 pub(crate) const HIGHPASS_CUTOFF_HZ: f64 = 80.0;
 /// ソフト側入力ゲインの下限・上限。
 pub(crate) const MIN_INPUT_GAIN: f32 = 0.2;
 pub(crate) const MAX_INPUT_GAIN: f32 = 3.0;
+/// CPU 推論スレッド数の既定値・許容範囲。
+///
+/// 短い発話では 4 を超えるスレッドは同期オーバーヘッドと他スレッド
+/// (音声キャプチャ / UI / VAD) との競合が増えやすく、遅延改善が
+/// 頭打ちになる。既定は 2、上限は 4 に抑える。
+pub(crate) const DEFAULT_NUM_THREADS: i32 = 2;
+pub(crate) const MIN_NUM_THREADS: i32 = 1;
+pub(crate) const MAX_NUM_THREADS: i32 = 4;
 /// 自動カットの開始レベル (%)。これ未満を無音化する。
 pub(crate) const AUTO_CUT_LEVEL_PERCENT: f32 = 20.0;
 /// 自動カットが閉じる前のホールド時間 (ms)。
@@ -89,6 +103,17 @@ pub(crate) const PREVIEW_INTERVAL_MS: u64 = 190;
 /// VAD が無音で区切らないまま長引くと再推論が重くなるため、これを超えたら
 /// 強制的に区間を確定して先頭を進める。
 pub(crate) const PREVIEW_MAX_SECONDS: f32 = 10.0;
+/// 部分推論を等間隔で回すための目標推論時間 (ms)。
+///
+/// これを超えたら未確定区間の上限と再推論頻度を下げ、確定済み VAD
+/// セグメント中心の更新へ寄せる。
+pub(crate) const PREVIEW_INFER_BUDGET_MS: f64 = 140.0;
+/// 推論が遅いときでも確保する未確定区間の最短長 (秒)。
+pub(crate) const PREVIEW_MIN_PARTIAL_SECONDS: f32 = 3.0;
+/// 部分推論を再実行するために必要な最小新規音声 (ms)。
+pub(crate) const PREVIEW_MIN_NEW_AUDIO_MS: u64 = 100;
+/// 推論完了後にワーカーを空ける最低時間 (ms)。
+pub(crate) const PREVIEW_INFER_COOLDOWN_MS: u64 = 40;
 /// ライブプレビューとして扱うモデルか。
 ///
 /// 速度が足りないモデルは対象外。現状は SenseVoice / ReazonSpeech のみ。
@@ -447,7 +472,7 @@ impl Default for Config {
             reazonspeech_model_dir: default_model_dir(REAZONSPEECH_DIR_NAME),
             haas_model_dir: default_model_dir(HAAS_JA_DIR_NAME),
             parakeet_model_dir: default_model_dir(PARAKEET_JA_DIR_NAME),
-            num_threads: 2,
+            num_threads: DEFAULT_NUM_THREADS,
             provider: "cpu".to_string(),
             language: "ja".to_string(),
             use_itn: true,
@@ -475,7 +500,7 @@ impl Default for Config {
             live_preview: false,
             preview_log_text: false,
 
-            highpass: false,
+            highpass: true,
             denoise: false,
             input_gain: 1.0,
 
@@ -650,7 +675,7 @@ impl Settings {
         if matches!(self.language.as_str(), "ja" | "en" | "zh" | "ko" | "yue") {
             config.language.clone_from(&self.language);
         }
-        config.num_threads = self.num_threads.clamp(1, 16);
+        config.num_threads = self.num_threads.clamp(MIN_NUM_THREADS, MAX_NUM_THREADS);
         config.sound_start = self.sound_start;
         config.sound_finish = self.sound_finish;
         config.sound_volume = self.sound_volume.clamp(0.0, 1.0);
@@ -750,10 +775,10 @@ SenseVoice / ReazonSpeech / Haas-ja を使う Push-to-Talk 音声入力 (Windows
   --paste-modifier MOD       貼り付けの修飾キー (既定: ctrl)
   --device SPEC              入力デバイス番号または名前の一部
   --language LANG            SenseVoice の認識言語 (既定: ja / auto/en/zh/ko/yue)
-  --num-threads N            CPU 推論スレッド数 (既定: 2)
+  --num-threads N            CPU 推論スレッド数 (1〜4、既定: 2)
   --provider NAME            ONNX Runtime provider (既定: cpu)
   --hotwords-score F         ホットワードスコア (現行エンジンは未対応)
-  --highpass / --no-highpass 80Hz ハイパスフィルタ (既定: OFF)
+  --highpass / --no-highpass 80Hz ハイパスフィルタ (既定: ON)
   --denoise / --no-denoise   RNNoise ノイズリダクション (未実装・指定しても無効)
   --pre-roll-ms MS           押下直前の音声を含める長さ (既定: 200)
   --min-duration-ms MS       これ未満の押下は破棄 (既定: 200)
@@ -926,7 +951,7 @@ impl Config {
             self.language = value.clone();
         }
         if let Some(value) = cli.num_threads {
-            self.num_threads = value.clamp(1, 16);
+            self.num_threads = value.clamp(MIN_NUM_THREADS, MAX_NUM_THREADS);
         }
         if let Some(value) = &cli.provider {
             self.provider = value.clone();
@@ -980,10 +1005,10 @@ mod tests {
         config.apply_cli(
             &parse_args(["--num-threads".to_string(), "999".to_string()]).expect("args"),
         );
-        assert_eq!(config.num_threads, 16);
+        assert_eq!(config.num_threads, MAX_NUM_THREADS);
         config
             .apply_cli(&parse_args(["--num-threads".to_string(), "0".to_string()]).expect("args"));
-        assert_eq!(config.num_threads, 1);
+        assert_eq!(config.num_threads, MIN_NUM_THREADS);
     }
 
     #[test]
@@ -1086,7 +1111,7 @@ mod tests {
         assert!((config.input_gain - 1.8).abs() < f32::EPSILON);
         assert_eq!(config.sound_theme, SoundTheme::Chime);
         assert!((config.sound_volume - 1.0).abs() < f32::EPSILON);
-        assert_eq!(config.num_threads, 16);
+        assert_eq!(config.num_threads, MAX_NUM_THREADS);
         assert_eq!(
             config.model_base_url,
             "https://models.example.co.jp/barevoice"

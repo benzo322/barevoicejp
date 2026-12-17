@@ -12,7 +12,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::config::{
     AUDIO_SCRATCH_SAMPLES, AUDIO_STREAM_TIMEOUT_MS, AUTO_CUT_HOLD_MS, AUTO_CUT_LEVEL_PERCENT,
-    Config, MAX_INPUT_GAIN, MIN_INPUT_GAIN, MIN_RING_SECONDS, MS_PER_SECOND,
+    Config, HIGHPASS_CUTOFF_HZ, MAX_INPUT_GAIN, MIN_INPUT_GAIN, MIN_RING_SECONDS, MS_PER_SECOND,
 };
 
 /// リサンプル時に余分に確保するサンプル数。
@@ -50,16 +50,20 @@ impl AudioTuning {
     }
 }
 
-/// 1 ストリーム分のゲイン・自動カット処理。ホールド時間の状態を保持する。
+/// 1 ストリーム分のハイパス・ゲイン・自動カット処理。
+/// フィルタとホールド時間の状態を保持する。
 struct InputProcessor {
     sample_rate: u32,
+    highpass: Option<HighpassFilter>,
     hold_remaining: usize,
 }
 
 impl InputProcessor {
-    fn new(sample_rate: u32) -> Self {
+    fn new(sample_rate: u32, highpass: bool) -> Self {
+        let sample_rate = sample_rate.max(1);
         Self {
-            sample_rate: sample_rate.max(1),
+            sample_rate,
+            highpass: highpass.then(|| HighpassFilter::new(sample_rate as f64, HIGHPASS_CUTOFF_HZ)),
             hold_remaining: 0,
         }
     }
@@ -68,11 +72,14 @@ impl InputProcessor {
         (self.sample_rate as u64 * AUTO_CUT_HOLD_MS as u64 / MS_PER_SECOND) as usize
     }
 
-    /// サンプルへゲインを掛けてクリップし、自動カットを適用する。
+    /// サンプルへハイパス・ゲインを掛けてクリップし、自動カットを適用する。
     /// 戻り値は自動カット後の RMS (入力レベル表示用)。
     fn process(&mut self, samples: &mut [f32], input_gain: f32) -> f32 {
         if samples.is_empty() {
             return 0.0;
+        }
+        if let Some(filter) = &mut self.highpass {
+            filter.process(samples);
         }
         let gain = if input_gain.is_finite() {
             input_gain.clamp(MIN_INPUT_GAIN, MAX_INPUT_GAIN)
@@ -331,6 +338,7 @@ impl AudioCapture {
             channels,
             input_rate,
             output_rate: config.sample_rate,
+            highpass: config.highpass,
         };
         let stream = match build_for_format(
             &device,
@@ -528,6 +536,7 @@ struct StreamLayout {
     channels: usize,
     input_rate: u32,
     output_rate: u32,
+    highpass: bool,
 }
 
 /// デバイスのサンプル形式に応じて入力ストリームを構築する。
@@ -597,7 +606,7 @@ where
     let error_xruns = Arc::clone(xruns);
     let tuning = Arc::clone(tuning);
     let channels = layout.channels.max(1);
-    let mut processor = InputProcessor::new(layout.input_rate);
+    let mut processor = InputProcessor::new(layout.input_rate, layout.highpass);
     let mut resampler = (layout.input_rate != layout.output_rate)
         .then(|| LinearResampler::new(layout.input_rate, layout.output_rate));
     let mut mono: Vec<f32> = Vec::with_capacity(AUDIO_SCRATCH_SAMPLES);
@@ -644,31 +653,94 @@ where
 // ---------------------------------------------------------------------------
 /// 2 次バターワースハイパス (scipy の `butter(2, cutoff, "highpass")` 相当)。
 ///
-/// 発話ごとに状態をリセットして適用する (フィルタはステートレスに呼ぶ)。
-pub(crate) fn highpass(samples: &mut [f32], sample_rate: f64, cutoff_hz: f64) {
-    if samples.is_empty() {
-        return;
-    }
-    let q = std::f64::consts::FRAC_1_SQRT_2;
-    let w0 = 2.0 * std::f64::consts::PI * cutoff_hz / sample_rate;
-    let (sin, cos) = w0.sin_cos();
-    let alpha = sin / (2.0 * q);
-    let a0 = 1.0 + alpha;
-    let b0 = ((1.0 + cos) / 2.0) / a0;
-    let b1 = (-(1.0 + cos)) / a0;
-    let b2 = ((1.0 + cos) / 2.0) / a0;
-    let a1 = (-2.0 * cos) / a0;
-    let a2 = (1.0 - alpha) / a0;
+/// ストリーム中は状態を保持したまま連続適用し、低域ノイズをゲート判定と
+/// 推論の前段で落とす。
+struct HighpassFilter {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
 
-    let mut z1 = 0.0f64;
-    let mut z2 = 0.0f64;
-    for sample in samples {
-        let x = *sample as f64;
-        let y = b0 * x + z1;
-        z1 = b1 * x - a1 * y + z2;
-        z2 = b2 * x - a2 * y;
-        *sample = y as f32;
+impl HighpassFilter {
+    fn new(sample_rate: f64, cutoff_hz: f64) -> Self {
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let w0 = 2.0 * std::f64::consts::PI * cutoff_hz / sample_rate.max(1.0);
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 + cos) / 2.0) / a0,
+            b1: (-(1.0 + cos)) / a0,
+            b2: ((1.0 + cos) / 2.0) / a0,
+            a1: (-2.0 * cos) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
     }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        for sample in samples {
+            let x = *sample as f64;
+            let y = self.b0 * x + self.z1;
+            self.z1 = self.b1 * x - self.a1 * y + self.z2;
+            self.z2 = self.b2 * x - self.a2 * y;
+            *sample = y as f32;
+        }
+    }
+}
+
+/// 推論入力の先頭・末尾の無音をフレーム単位で切り詰め、前後へ無音を足す。
+///
+/// 無音判定は短いフレームの RMS で行い、語頭・語尾を削りすぎないよう
+/// 音素の欠落防止に十分なパディングを付ける。すべて無音ならパディング分
+/// だけのゼロ列を返す。
+pub(crate) fn trim_and_pad(
+    samples: &[f32],
+    sample_rate: u32,
+    frame_ms: u32,
+    pad_ms: u32,
+    silence_rms: f32,
+) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let rate = u64::from(sample_rate.max(1));
+    let frame_samples = (rate * u64::from(frame_ms) / MS_PER_SECOND).max(1) as usize;
+    let pad_samples = (rate * u64::from(pad_ms) / MS_PER_SECOND) as usize;
+    let threshold = if silence_rms.is_finite() {
+        silence_rms.max(0.0)
+    } else {
+        0.0
+    };
+    let threshold_sq = threshold * threshold;
+
+    let mut first_active = None;
+    let mut last_active = None;
+    for (index, frame) in samples.chunks(frame_samples).enumerate() {
+        let mean_sq = frame.iter().map(|sample| sample * sample).sum::<f32>() / frame.len() as f32;
+        if mean_sq >= threshold_sq {
+            first_active.get_or_insert(index);
+            last_active = Some(index);
+        }
+    }
+
+    let Some(first_frame) = first_active else {
+        return vec![0.0; pad_samples * 2];
+    };
+    let last_frame = last_active.unwrap_or(first_frame);
+    let start = first_frame * frame_samples;
+    let end = ((last_frame + 1) * frame_samples).min(samples.len());
+    let speech = &samples[start..end];
+    let mut out = Vec::with_capacity(pad_samples * 2 + speech.len());
+    out.resize(pad_samples, 0.0);
+    out.extend_from_slice(speech);
+    out.resize(out.len() + pad_samples, 0.0);
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -814,15 +886,29 @@ mod tests {
     #[test]
     fn highpass_removes_dc() {
         let mut samples = vec![0.5f32; 16_000];
-        highpass(&mut samples, 16_000.0, 80.0);
+        HighpassFilter::new(16_000.0, 80.0).process(&mut samples);
         let tail = &samples[8_000..];
         let mean = tail.iter().sum::<f32>() / tail.len() as f32;
         assert!(mean.abs() < 1e-3, "mean={mean}");
     }
 
     #[test]
+    fn highpass_runs_before_gate_and_rejects_dc() {
+        let mut processor = InputProcessor::new(16_000, true);
+        let mut block = vec![0.08f32; 160];
+        // 2 秒分流してフィルタを定常状態にする。
+        for _ in 0..200 {
+            let _ = processor.process(&mut block, 1.0);
+            block.fill(0.08);
+        }
+        let level = processor.process(&mut block, 1.0);
+        assert_eq!(level, 0.0, "DC がゲートを通過している");
+        assert!(block.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
     fn input_gain_amplifies_and_clamps_samples() {
-        let mut processor = InputProcessor::new(16_000);
+        let mut processor = InputProcessor::new(16_000, false);
         let mut samples = vec![0.25, -0.25, 0.6, -0.6];
         let level = processor.process(&mut samples, 2.0);
         assert!((samples[0] - 0.5).abs() < 1e-6);
@@ -843,7 +929,7 @@ mod tests {
 
     #[test]
     fn auto_cut_holds_for_250ms_then_mutes() {
-        let mut processor = InputProcessor::new(1_000);
+        let mut processor = InputProcessor::new(1_000, false);
         let mut loud = vec![0.08f32; 10];
         let level = processor.process(&mut loud, 1.0);
         assert!(level > 0.0);
@@ -871,7 +957,7 @@ mod tests {
 
     #[test]
     fn auto_cut_cuts_tail_within_block_after_hold() {
-        let mut processor = InputProcessor::new(1_000);
+        let mut processor = InputProcessor::new(1_000, false);
         let mut loud = vec![0.08f32; 10];
         processor.process(&mut loud, 1.0);
 
@@ -882,6 +968,31 @@ mod tests {
         assert!(quiet[250..].iter().all(|sample| *sample == 0.0));
         let expected = (0.001f32 * 0.001 * 250.0 / 250.0).sqrt();
         assert!((level - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn trim_and_pad_strips_silence_and_adds_boundaries() {
+        let sample_rate = 16_000;
+        let mut input = vec![0.0001f32; 1_600];
+        input.extend(std::iter::repeat_n(0.02f32, 3_200));
+        input.extend(std::iter::repeat_n(0.0f32, 1_600));
+        let original = input.clone();
+
+        let output = trim_and_pad(&input, sample_rate, 10, 150, 5.0e-4);
+        // 150ms padding + 200ms speech + 150ms padding。
+        assert_eq!(output.len(), 2_400 + 3_200 + 2_400);
+        assert!(output[..2_400].iter().all(|sample| *sample == 0.0));
+        assert!(output[2_400..5_600].iter().all(|sample| *sample == 0.02));
+        assert!(output[5_600..].iter().all(|sample| *sample == 0.0));
+        assert_eq!(input, original, "入力バッファを書き換えている");
+    }
+
+    #[test]
+    fn trim_and_pad_returns_padded_silence_for_silent_input() {
+        let input = vec![0.0f32; 3_200];
+        let output = trim_and_pad(&input, 16_000, 10, 150, 5.0e-4);
+        assert_eq!(output.len(), 4_800);
+        assert!(output.iter().all(|sample| *sample == 0.0));
     }
 
     #[test]
@@ -925,7 +1036,7 @@ mod tests {
         // ゲイン適用前はしきい値未満でも、3 倍すると超える入力。
         let threshold = auto_cut_threshold_rms();
         assert!(0.002 < threshold);
-        let mut processor = InputProcessor::new(1_000);
+        let mut processor = InputProcessor::new(1_000, false);
         let mut samples = vec![0.002f32; 10];
         let level = processor.process(&mut samples, 3.0);
         assert!(level > 0.0);

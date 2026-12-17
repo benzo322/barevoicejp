@@ -8,9 +8,60 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
+/// 同じ文字列の読みを何度も IME へ問い合わせないための上限。
+const CACHE_LIMIT: usize = 2_048;
+
+/// 使用順つきの有界キャッシュ。
+struct LruCache {
+    limit: usize,
+    clock: u64,
+    entries: HashMap<String, (Option<String>, u64)>,
+}
+
+impl LruCache {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get(&mut self, key: &str) -> Option<Option<String>> {
+        let tick = self.next_tick();
+        let (value, used) = self.entries.get_mut(key)?;
+        *used = tick;
+        Some(value.clone())
+    }
+
+    fn insert(&mut self, key: String, value: Option<String>) {
+        let tick = self.next_tick();
+        if let Some((existing, used)) = self.entries.get_mut(&key) {
+            *existing = value;
+            *used = tick;
+            return;
+        }
+        if self.entries.len() >= self.limit {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(key, (value, tick));
+    }
+}
+
 /// 同じ文字列の読みを何度も IME へ問い合わせない。
-static CACHE: LazyLock<Mutex<HashMap<String, Option<String>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static CACHE: LazyLock<Mutex<LruCache>> = LazyLock::new(|| Mutex::new(LruCache::new(CACHE_LIMIT)));
 
 /// 漢字を含む文字列の読みを返す。漢字が無い・IME が使えない場合は `None`。
 pub(crate) fn reading(text: &str) -> Option<String> {
@@ -19,13 +70,20 @@ pub(crate) fn reading(text: &str) -> Option<String> {
         return None;
     }
 
+    // IME 呼び出しは遅いのでロックを持ったまま実行しない。
+    let cached = {
+        let mut cache = CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.get(text)
+    };
+    if let Some(cached) = cached {
+        return cached;
+    }
+    let result = lookup(text).filter(|reading| !reading.trim().is_empty());
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(cached) = cache.get(text) {
-        return cached.clone();
-    }
-    let result = lookup(text).filter(|reading| !reading.trim().is_empty());
     cache.insert(text.to_string(), result.clone());
     result
 }
@@ -128,5 +186,17 @@ mod tests {
     fn ignores_kana_and_ascii() {
         assert!(reading("ひらがな").is_none());
         assert!(reading("GitHub").is_none());
+    }
+
+    #[test]
+    fn lru_cache_evicts_least_recently_used_entry() {
+        let mut cache = LruCache::new(2);
+        cache.insert("a".to_string(), Some("A".to_string()));
+        cache.insert("b".to_string(), Some("B".to_string()));
+        assert_eq!(cache.get("a"), Some(Some("A".to_string())));
+        cache.insert("c".to_string(), None);
+        assert!(cache.get("b").is_none(), "最も古い b が残っている");
+        assert_eq!(cache.get("a"), Some(Some("A".to_string())));
+        assert_eq!(cache.get("c"), Some(None), "None もキャッシュ対象");
     }
 }

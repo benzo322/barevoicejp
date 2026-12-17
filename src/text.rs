@@ -845,14 +845,21 @@ impl TextFormatter {
 
         // (score, match_len, start, entry)
         let mut candidates: Vec<(f64, usize, usize, &FuzzyEntry)> = Vec::new();
+        let mut ratio_scratch = EditScratch::default();
         for entry in &self.fuzzy_entries {
             let reading = &entry.reading;
             let reading_len = reading.len();
             if reading_len == 0 {
                 continue;
             }
+            // 走査し得る最短ウィンドウより短いテキストは比較しない。
+            let min_match_len = reading_len.saturating_sub(FUZZY_LENGTH_SLACK).max(1);
+            if text_len < min_match_len {
+                continue;
+            }
 
-            let Some((mut score, start, mut end)) = partial_ratio_alignment(reading, text_chars)
+            let Some((mut score, start, mut end)) =
+                partial_ratio_alignment(reading, text_chars, &mut ratio_scratch)
             else {
                 continue;
             };
@@ -866,7 +873,7 @@ impl TextFormatter {
                 if end <= start {
                     continue;
                 }
-                score = ratio(reading, &text_chars[start..end]);
+                score = ratio_scratch.ratio(reading, &text_chars[start..end]);
             }
 
             // partial_ratio は短い断片でも 100 になり得るため、
@@ -1957,43 +1964,99 @@ fn upsert(entries: &mut Vec<(String, String)>, key: &str, value: &str) {
     }
 }
 
+/// 文字スライス用の編集距離バッファ。複数ウィンドウで行配列を再利用する。
+#[derive(Default)]
+struct EditScratch {
+    previous: Vec<usize>,
+    current: Vec<usize>,
+}
+
+impl EditScratch {
+    /// 編集距離を文字数の和で正規化した類似度 (0–100)。
+    fn ratio(&mut self, left: &[char], right: &[char]) -> f64 {
+        if left.is_empty() || right.is_empty() {
+            return 0.0;
+        }
+        let distance = self.distance(left, right) as f64;
+        let total = (left.len() + right.len()) as f64;
+        // rapidfuzz の ratio と同じく、編集距離を「両者の長さの和」で正規化する。
+        100.0 * (1.0 - distance / total)
+    }
+
+    fn distance(&mut self, left: &[char], right: &[char]) -> usize {
+        let columns = right.len();
+        self.previous.clear();
+        self.previous.extend(0..=columns);
+        self.current.clear();
+        self.current.resize(columns + 1, 0);
+
+        for (row, &left_char) in left.iter().enumerate() {
+            self.current[0] = row + 1;
+            for (column, &right_char) in right.iter().enumerate() {
+                let substitution = self.previous[column] + usize::from(left_char != right_char);
+                let deletion = self.previous[column + 1] + 1;
+                let insertion = self.current[column] + 1;
+                self.current[column + 1] = substitution.min(deletion).min(insertion);
+            }
+            std::mem::swap(&mut self.previous, &mut self.current);
+        }
+        self.previous[columns]
+    }
+}
+
 /// 部分一致の最良区間 (score, start, end) を返す。
 ///
 /// rapidfuzz の `partial_ratio_alignment` と同じく、読みの長さ ±
 /// [`FUZZY_LENGTH_SLACK`] のウィンドウをテキスト全体で走査し、
-/// 最も類似する区間を採用する。
-fn partial_ratio_alignment(reading: &[char], text: &[char]) -> Option<(f64, usize, usize)> {
+/// 最も類似する区間を採用する。DP バッファは呼び出し間で再利用し、
+/// 長さ・先頭文字/末尾文字から編集距離の下限を出して明らかに劣る
+/// ウィンドウは計算前に捨てる。
+fn partial_ratio_alignment(
+    reading: &[char],
+    text: &[char],
+    scratch: &mut EditScratch,
+) -> Option<(f64, usize, usize)> {
     let reading_len = reading.len();
     if reading_len == 0 || text.is_empty() {
         return None;
     }
     let min_len = reading_len.saturating_sub(FUZZY_LENGTH_SLACK).max(1);
     let max_len = (reading_len + FUZZY_LENGTH_SLACK).min(text.len());
+    if min_len > max_len {
+        return None;
+    }
 
     let mut best: Option<(f64, usize, usize)> = None;
     for window_len in min_len..=max_len {
         for start in 0..=text.len() - window_len {
             let end = start + window_len;
-            let score = ratio(reading, &text[start..end]);
+            let window = &text[start..end];
+            let len_diff = reading_len.abs_diff(window_len);
+            let boundary_mismatch = if len_diff == 0 {
+                if window_len == 1 {
+                    usize::from(reading[0] != window[0])
+                } else {
+                    usize::from(reading[0] != window[0])
+                        + usize::from(reading[reading_len - 1] != window[window_len - 1])
+                }
+            } else {
+                0
+            };
+            let lower_bound = len_diff.max(boundary_mismatch);
+            if let Some((best_score, _, _)) = best {
+                let upper_bound =
+                    100.0 * (1.0 - lower_bound as f64 / (reading_len + window_len) as f64);
+                if upper_bound <= best_score {
+                    continue;
+                }
+            }
+            let score = scratch.ratio(reading, window);
             if best.is_none_or(|(best_score, _, _)| score > best_score) {
                 best = Some((score, start, end));
             }
         }
     }
     best
-}
-
-/// 編集距離を文字数の和で正規化した類似度 (0–100)。
-fn ratio(left: &[char], right: &[char]) -> f64 {
-    if left.is_empty() || right.is_empty() {
-        return 0.0;
-    }
-    let left: String = left.iter().collect();
-    let right: String = right.iter().collect();
-    // rapidfuzz の ratio と同じく、編集距離を「両者の長さの和」で正規化する。
-    let distance = strsim::levenshtein(&left, &right) as f64;
-    let total = (left.chars().count() + right.chars().count()) as f64;
-    100.0 * (1.0 - distance / total)
 }
 
 /// 置換語の前後が英日境界なら、読みやすさのため空白を補う。
@@ -2560,5 +2623,64 @@ mod tests {
             0
         );
         fs::remove_dir_all(&dir).expect("一時ディレクトリを削除");
+    }
+
+    #[test]
+    fn edit_scratch_ratio_matches_strsim_on_char_slices() {
+        let mut scratch = EditScratch::default();
+        for (left, right) in [
+            ("かな", "カナ"),
+            ("きょうは", "きようは"),
+            ("ぎっとはぶ", "きっとはぶ"),
+            ("abc", "acb"),
+            ("日本語", "日本語入力"),
+            ("", "abc"),
+        ] {
+            let left: Vec<char> = left.chars().collect();
+            let right: Vec<char> = right.chars().collect();
+            let expected = if left.is_empty() || right.is_empty() {
+                0.0
+            } else {
+                let left_string: String = left.iter().collect();
+                let right_string: String = right.iter().collect();
+                let distance = strsim::levenshtein(&left_string, &right_string) as f64;
+                100.0 * (1.0 - distance / (left.len() + right.len()) as f64)
+            };
+            let actual = scratch.ratio(&left, &right);
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "{left:?} vs {right:?}: {actual} != {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn pruned_partial_alignment_matches_full_scan() {
+        let mut scratch = EditScratch::default();
+        for reading in ["ぎっとはぶ", "たいぷすくりぷと", "かな"] {
+            let reading: Vec<char> = reading.chars().collect();
+            for text in [
+                "きょうはぎっとはぶをひらいた",
+                "たいぷすくりぷとではなす",
+                "かなだのきょう",
+                "あいうえお",
+            ] {
+                let text: Vec<char> = text.chars().collect();
+                let actual = partial_ratio_alignment(&reading, &text, &mut scratch);
+                let mut best: Option<(f64, usize, usize)> = None;
+                let min_len = reading.len().saturating_sub(FUZZY_LENGTH_SLACK).max(1);
+                let max_len = (reading.len() + FUZZY_LENGTH_SLACK).min(text.len());
+                for window_len in min_len..=max_len {
+                    for start in 0..=text.len() - window_len {
+                        let windows = &text[start..start + window_len];
+                        let score = scratch.ratio(&reading, windows);
+                        if best.is_none_or(|(best_score, _, _)| score > best_score) {
+                            best = Some((score, start, start + window_len));
+                        }
+                    }
+                }
+                assert_eq!(actual, best);
+            }
+        }
     }
 }

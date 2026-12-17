@@ -13,7 +13,7 @@
 | `autostart` | `false` | Windows ログオン時に自動起動 |
 | `device` | （なし） | 入力デバイスの番号、または名前の一部 |
 | `language` | `ja` | SenseVoice の認識言語（`ja` / `en` / `zh` / `ko` / `yue`） |
-| `num_threads` | `2` | CPU 推論スレッド数（1〜16） |
+| `num_threads` | `2` | CPU 推論スレッド数（1〜4） |
 | `sound_start` / `sound_finish` | `true` | 録音開始・終了の通知音 |
 | `sound_volume` | `0.55` | 通知音の音量（0.0〜1.0） |
 | `sound_theme` | `soft` | `soft` / `pop` / `chime` / `subtle` |
@@ -39,10 +39,10 @@ BAREVoiceJP [オプション]
 | `--hotkey KEY` | `alt_r` | 録音キー |
 | `--device SPEC` | 既定デバイス | 入力デバイス番号、または名前の一部 |
 | `--language LANG` | `ja` | SenseVoice の言語（`auto` も可） |
-| `--num-threads N` | `2` | CPU スレッド数 |
+| `--num-threads N` | `2` | CPU スレッド数（1〜4） |
 | `--provider NAME` | `cpu` | ONNX Runtime execution provider |
 | `--hotwords-score F` | `2.0` | ホットワードスコア（現行エンジンは未対応） |
-| `--highpass` / `--no-highpass` | OFF | 80 Hz ハイパスフィルタ |
+| `--highpass` / `--no-highpass` | ON | 80 Hz ハイパスフィルタ（ゲート・推論の前段） |
 | `--denoise` / `--no-denoise` | OFF | RNNoise ノイズリダクション（未実装・指定しても無効） |
 | `--pre-roll-ms MS` | `200` | 押下直前の音声を含める長さ |
 | `--min-duration-ms MS` | `200` | これ未満の押下は破棄 |

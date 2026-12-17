@@ -858,7 +858,9 @@ fn empty_config(config: &Config) -> SherpaOnnxOfflineRecognizerConfig {
     let mut cfg: SherpaOnnxOfflineRecognizerConfig = unsafe { std::mem::zeroed() };
     cfg.feat_config.sample_rate = config.sample_rate as i32;
     cfg.feat_config.feature_dim = config::FEATURE_DIM;
-    cfg.model_config.num_threads = config.num_threads;
+    cfg.model_config.num_threads = config
+        .num_threads
+        .clamp(config::MIN_NUM_THREADS, config::MAX_NUM_THREADS);
     cfg.model_config.debug = 0;
     cfg.max_active_paths = config::MAX_ACTIVE_PATHS;
     cfg
