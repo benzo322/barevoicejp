@@ -115,7 +115,7 @@ impl InputProcessor {
 ///
 /// UI 側は `sqrt(rms * 9)` を入力レベル (%) として描画するため、
 /// 自動カット閾値も同じ正規化に合わせる。
-fn auto_cut_threshold_rms() -> f32 {
+pub(crate) fn auto_cut_threshold_rms() -> f32 {
     let normalized = (AUTO_CUT_LEVEL_PERCENT / 100.0).clamp(0.0, 1.0);
     (normalized * normalized) / 9.0
 }
@@ -1042,5 +1042,98 @@ mod tests {
         assert!(level > 0.0);
         assert!(samples.iter().all(|sample| *sample > 0.0));
         assert!((level - 0.006).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod bench_audio {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "手動ベンチマーク (cargo test --release --locked bench_audio -- --ignored --nocapture)"]
+    fn bench_audio() {
+        let rate = 16_000u32;
+        let mut samples = Vec::with_capacity(rate as usize * 5);
+        for index in 0..rate as usize * 5 {
+            let t = index as f32 / rate as f32;
+            samples.push((t * 440.0 * std::f32::consts::TAU).sin() * 0.02);
+        }
+
+        let iters = 20usize;
+        let mut filtered = samples.clone();
+        let mut filter = HighpassFilter::new(rate as f64, HIGHPASS_CUTOFF_HZ);
+        let start = Instant::now();
+        for _ in 0..iters {
+            filter.process(&mut filtered);
+        }
+        println!(
+            "BENCH highpass_stateful_ms_per_5s={:.4}",
+            start.elapsed().as_secs_f64() * 1000.0 / iters as f64
+        );
+
+        for highpass in [false, true] {
+            let mut processor = InputProcessor::new(rate, highpass);
+            let mut blocks = samples.clone();
+            let starts = 30usize;
+            let start = Instant::now();
+            for _ in 0..starts {
+                for block in blocks.chunks_mut(256) {
+                    let _ = processor.process(block, 1.0);
+                }
+            }
+            println!(
+                "BENCH callback_highpass_{}_ms_per_5s={:.4} blocks={}",
+                highpass,
+                start.elapsed().as_secs_f64() * 1000.0 / starts as f64,
+                blocks.len().div_ceil(256)
+            );
+        }
+
+        let rate_usize = rate as usize;
+        let mut five = Vec::with_capacity(rate_usize * 5);
+        five.resize(rate_usize, 0.0);
+        for index in 0..rate_usize * 3 {
+            let t = index as f32 / rate as f32;
+            five.push((t * 440.0 * std::f32::consts::TAU).sin() * 0.02);
+        }
+        five.resize(five.len() + rate_usize, 0.0);
+        for pad_ms in [100u32, 150u32] {
+            let iterations = 100usize;
+            let start = Instant::now();
+            let mut out_len = 0usize;
+            for _ in 0..iterations {
+                out_len = trim_and_pad(&five, rate, 10, pad_ms, 5.0e-4).len();
+            }
+            println!(
+                "BENCH trim_5s_pad{}_ms={:.4} in_samples={} out_samples={} out_s={:.2}",
+                pad_ms,
+                start.elapsed().as_secs_f64() * 1000.0 / iterations as f64,
+                five.len(),
+                out_len,
+                out_len as f64 / rate as f64
+            );
+        }
+
+        let mut tight = Vec::with_capacity(rate_usize * 3);
+        tight.resize(rate_usize / 5, 0.0);
+        for index in 0..rate_usize {
+            let t = index as f32 / rate as f32;
+            tight.push((t * 440.0 * std::f32::consts::TAU).sin() * 0.02);
+        }
+        tight.resize(tight.len() + (rate_usize as f32 * 0.08) as usize, 0.0);
+        let iterations = 100usize;
+        let start = Instant::now();
+        let mut tight_out = 0usize;
+        for _ in 0..iterations {
+            tight_out = trim_and_pad(&tight, rate, 10, 150, 5.0e-4).len();
+        }
+        println!(
+            "BENCH trim_1_28s_ms={:.4} in_samples={} out_samples={} out_s={:.2}",
+            start.elapsed().as_secs_f64() * 1000.0 / iterations as f64,
+            tight.len(),
+            tight_out,
+            tight_out as f64 / rate as f64
+        );
     }
 }

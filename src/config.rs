@@ -61,10 +61,11 @@ pub(crate) const MIN_INPUT_GAIN: f32 = 0.2;
 pub(crate) const MAX_INPUT_GAIN: f32 = 3.0;
 /// CPU 推論スレッド数の既定値・許容範囲。
 ///
-/// 短い発話では 4 を超えるスレッドは同期オーバーヘッドと他スレッド
-/// (音声キャプチャ / UI / VAD) との競合が増えやすく、遅延改善が
-/// 頭打ちになる。既定は 2、上限は 4 に抑える。
-pub(crate) const DEFAULT_NUM_THREADS: i32 = 2;
+/// 実測では 2 → 4 スレッドで短い発話から長い発話まで 17〜29% の
+/// 推論短縮が得られたため、既定を 4 とする。4 を超えると同期
+/// オーバーヘッドと他スレッド (音声キャプチャ / UI / VAD) との競合が
+/// 増えやすいため、上限は 4 に抑える。
+pub(crate) const DEFAULT_NUM_THREADS: i32 = 4;
 pub(crate) const MIN_NUM_THREADS: i32 = 1;
 pub(crate) const MAX_NUM_THREADS: i32 = 4;
 /// 自動カットの開始レベル (%)。これ未満を無音化する。
@@ -775,7 +776,7 @@ SenseVoice / ReazonSpeech / Haas-ja を使う Push-to-Talk 音声入力 (Windows
   --paste-modifier MOD       貼り付けの修飾キー (既定: ctrl)
   --device SPEC              入力デバイス番号または名前の一部
   --language LANG            SenseVoice の認識言語 (既定: ja / auto/en/zh/ko/yue)
-  --num-threads N            CPU 推論スレッド数 (1〜4、既定: 2)
+  --num-threads N            CPU 推論スレッド数 (1〜4、既定: 4)
   --provider NAME            ONNX Runtime provider (既定: cpu)
   --hotwords-score F         ホットワードスコア (現行エンジンは未対応)
   --highpass / --no-highpass 80Hz ハイパスフィルタ (既定: ON)

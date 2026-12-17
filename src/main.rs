@@ -11,6 +11,8 @@
 mod app;
 mod atomic_file;
 mod audio;
+#[cfg(test)]
+mod bench;
 mod clipboard;
 mod config;
 mod dll;
@@ -26,6 +28,7 @@ mod preview;
 mod sound;
 mod state;
 mod stats;
+mod telemetry;
 mod text;
 mod tray;
 mod ui;

@@ -369,6 +369,22 @@ mod tests {
         assert_eq!(machine.state(), AppState::Pasting);
         machine.finish_pasting();
         assert_eq!(machine.state(), AppState::Idle);
+
+        // 前の発話の貼り付け待ち中に次の録音が始まっても、録音状態を壊さない。
+        let t0 = Instant::now();
+        machine.state = AppState::Processing;
+        machine.begin_pasting();
+        assert_eq!(machine.state(), AppState::Pasting);
+        assert!(machine.begin_recording(t0, ms(250), 100));
+        assert_eq!(machine.state(), AppState::Recording);
+        // 前の発話の貼り付け開始・完了・中断通知は Recording を触らない。
+        machine.begin_pasting();
+        machine.finish_pasting();
+        machine.abort();
+        assert_eq!(machine.state(), AppState::Recording);
+        let released = machine.release(t0 + ms(400), 0, 8000, ms(200));
+        assert!(matches!(released, ReleaseOutcome::Captured { .. }));
+        assert_eq!(machine.state(), AppState::Processing);
     }
 
     #[test]

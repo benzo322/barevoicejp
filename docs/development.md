@@ -51,6 +51,58 @@ cargo run --release -- --eval tests/text_cases.json --sweep
 
 カテゴリ別の正解率、外したケース、ファジーしきい値ごとの誤爆と表記揺れの救出数が出る。`--eval` ではマイクも ASR も初期化しない。
 
+`#[ignore]` の実 IME テストは `cargo test --locked -- --ignored` で明示実行する。通常の単体テストでは IME 呼び出しをモック（常に `None`）に差し替えている。
+
+### 軽量ベンチマーク
+
+リリース版と同じ最適化で、主要なホットパスを手動計測できる。`--ignored` を付けたときだけ実行され、通常の `cargo test` には含まれない。
+
+```powershell
+# テキスト整形・IMEキャッシュ・VAD (モデル不要、約1秒)
+cargo test --release --locked bench_core -- --ignored --nocapture --test-threads=1
+
+# ハイパス・音声コールバック・無音トリミング (モデル不要、約0.1秒)
+cargo test --release --locked bench_audio -- --ignored --nocapture --test-threads=1
+
+# ReazonSpeech 推論 + num_threads スイープ (モデルと DLL が必要)
+cargo test --release --locked bench_asr -- --ignored --nocapture --test-threads=1
+
+# 実 IME を使った確定整形の内訳 (日本語 IME が必要。--release 無しで debug も計測可)
+cargo test --release --locked bench_ime_format_cold -- --ignored --nocapture --test-threads=1
+```
+
+`bench_asr` は環境変数で任意の WAV や条件を指定できる。
+
+```powershell
+$env:BENCH_WAV = "C:\work\recorded.wav"       # 16-bit PCM mono/stereo、16kHz 以外は線形リサンプル
+$env:BENCH_THREADS = "1,2,3,4"               # 省略時は 1〜4 をスイープ
+$env:BENCH_ITERATIONS = "5"                  # 省略時 3
+$env:BENCH_PAD_MS = "150"                    # 前後パディング (ms)
+$env:BENCH_PAD_SILENCE_MS = "1500"           # テスト用に前後へ無音を足す (ms、省略時 0)
+$env:BENCH_SHOW_TEXT = "1"                   # 認識本文も表示する
+cargo test --release --locked bench_asr -- --ignored --nocapture --test-threads=1
+```
+
+`bench_core` で実 IME のキャッシュミスも見る場合だけ `$env:BENCH_IME_MISSES = "1"` を指定する（マシンによっては十数秒かかる）。`BENCH_MODEL_DIR` でモデルのディレクトリを差し替えられる。
+
+### 実テスト用の計測ログ (JSONL) と WAV 採取
+
+環境変数で明示的に有効化したときだけ、1 発話ごとのメタデータを JSONL へ非同期書き込みする。既定では認識テキスト本文・音声 WAV を保存しない。設定画面や `config.toml` の項目は増えない。
+
+```powershell
+$env:BAREVOICEJP_METRICS_LOG = "C:\work\metrics.jsonl"          # 有効化 (JSONL 追記)
+$env:BAREVOICEJP_METRICS_TEXT = "1"                             # 任意: 認識本文も記録
+$env:BAREVOICEJP_METRICS_WAV_DIR = "C:\work\utterance_wavs"      # 任意: 前処理前後 WAV を保存
+```
+
+WAV は `utterance-000001-raw.wav`（トリミング前、入力ゲート・ハイパス適用後）と `utterance-000001-processed.wav`（無音トリミング＋パディング後）の 16-bit PCM mono 16kHz で保存される。集計は同梱スクリプトで行う。
+
+```powershell
+python tools/summarize_metrics.py C:\work\metrics.jsonl
+```
+
+計測項目は、発話の音声長・削減率・RMS/ピーク・ゲート通過、`vad_ms` / `preprocess_ms`（トリミング）/ `asr_ms` / `format_ms` / `ime_ms` と IME ヒット・ミス・省略回数、`paste_ms` / `release_to_paste_ms`、`clipboard_retries` とフォールバック有無、`xruns` など。書き込みは専用スレッド経由で、録音コールバックや貼り付け処理をブロックしない。
+
 `models::tests` は HTTP モックサーバー、UNC / 絶対パス、マニフェスト解析、SHA-256 の一致と不一致、ダウンロード→検証→展開→完了までを通す。
 
 ```powershell

@@ -7,9 +7,68 @@
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
+
+#[cfg(windows)]
+use std::cell::RefCell;
+#[cfg(windows)]
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, CLSIDFromProgID, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize,
+};
+#[cfg(windows)]
+use windows::Win32::UI::Input::Ime::IFELanguage;
+#[cfg(windows)]
+use windows::core::{BSTR, IUnknown, w};
 
 /// 同じ文字列の読みを何度も IME へ問い合わせないための上限。
 const CACHE_LIMIT: usize = 2_048;
+
+/// 読み取得の統計。ワーカースレッド単位で集計し、テレメトリへ渡す。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ImeCounters {
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    /// キャッシュ限定取得で見つからず、IME 呼び出しを省略した回数。
+    pub(crate) skipped: u64,
+    /// 実際に IME へ問い合わせた時間 (ms)。
+    pub(crate) lookup_ms: f64,
+}
+
+thread_local! {
+    static COUNTERS: std::cell::Cell<ImeCounters> =
+        const { std::cell::Cell::new(ImeCounters { hits: 0, misses: 0, skipped: 0, lookup_ms: 0.0 }) };
+}
+
+fn note_hit() {
+    COUNTERS.with(|cell| {
+        let mut counters = cell.get();
+        counters.hits += 1;
+        cell.set(counters);
+    });
+}
+
+fn note_skip() {
+    COUNTERS.with(|cell| {
+        let mut counters = cell.get();
+        counters.skipped += 1;
+        cell.set(counters);
+    });
+}
+
+fn note_miss(lookup_ms: f64) {
+    COUNTERS.with(|cell| {
+        let mut counters = cell.get();
+        counters.misses += 1;
+        counters.lookup_ms += lookup_ms;
+        cell.set(counters);
+    });
+}
+
+/// 現在スレッドの読み取得統計。
+pub(crate) fn counters() -> ImeCounters {
+    COUNTERS.with(std::cell::Cell::get)
+}
 
 /// 使用順つきの有界キャッシュ。
 struct LruCache {
@@ -78,14 +137,44 @@ pub(crate) fn reading(text: &str) -> Option<String> {
         cache.get(text)
     };
     if let Some(cached) = cached {
+        note_hit();
         return cached;
     }
+    let started = Instant::now();
     let result = lookup(text).filter(|reading| !reading.trim().is_empty());
+    note_miss(started.elapsed().as_secs_f64() * 1000.0);
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.insert(text.to_string(), result.clone());
     result
+}
+
+/// キャッシュにある読みだけを返す。無ければ IME を呼ばずに `None`。
+///
+/// ライブプレビューのように結果表示を急ぐ経路で使う。重い IME 呼び出しで
+/// ワーカーを詰まらせず、確定時の `reading()` で改めて解決する。
+pub(crate) fn reading_cached(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || !text.chars().any(is_kanji) {
+        return None;
+    }
+    let cached = {
+        let mut cache = CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.get(text)
+    };
+    match cached {
+        Some(value) => {
+            note_hit();
+            value
+        }
+        None => {
+            note_skip();
+            None
+        }
+    }
 }
 
 fn is_kanji(c: char) -> bool {
@@ -96,77 +185,164 @@ fn is_kanji(c: char) -> bool {
         | '\u{3005}')
 }
 
-#[cfg(windows)]
+// テストでは既定で IME を呼ばない。実 IME 検証はスレッド単位で明示的に有効化する。
+#[cfg(all(test, windows))]
+thread_local! {
+    static REAL_IME_FOR_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn enable_real_ime_for_test() {
+    REAL_IME_FOR_TESTS.with(|cell| cell.set(true));
+}
+
+#[cfg(test)]
+fn lookup(_text: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        if REAL_IME_FOR_TESTS.with(std::cell::Cell::get) {
+            return lookup_real(_text);
+        }
+    }
+    None
+}
+
+#[cfg(not(test))]
 fn lookup(text: &str) -> Option<String> {
-    use windows::Win32::System::Com::{
-        CLSCTX_ALL, CLSIDFromProgID, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        CoUninitialize,
-    };
-    use windows::Win32::UI::Input::Ime::IFELanguage;
-    use windows::core::{BSTR, IUnknown, w};
-
-    /// COM を初期化したときだけ `CoUninitialize` する。
-    struct ComGuard(bool);
-    impl ComGuard {
-        fn init() -> Self {
-            // 既に別の apartment で初期化済み (RPC_E_CHANGED_MODE) でも
-            // そのまま IFELanguage を試す。失敗しても呼び出し側が諦める。
-            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            Self(hr.is_ok())
-        }
+    #[cfg(windows)]
+    {
+        lookup_real(text)
     }
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
-        }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        None
     }
+}
 
-    unsafe {
-        let _com = ComGuard::init();
-        // CLSID_CMultiLanguage ではなく、日本語 IME の ProgID から
-        // IFELanguage を実装するクラスを作る。
-        let clsid = match CLSIDFromProgID(w!("MSIME.Japan")) {
-            Ok(clsid) => clsid,
-            Err(exc) => {
-                crate::debug!("IME: CLSIDFromProgID に失敗: {exc:?}");
+#[cfg(windows)]
+struct ImeClient {
+    language: IFELanguage,
+    _com: ComGuard,
+}
+
+#[cfg(windows)]
+impl ImeClient {
+    fn new() -> Option<Self> {
+        unsafe {
+            let com = ComGuard::init();
+            // CLSID_CMultiLanguage ではなく、日本語 IME の ProgID から
+            // IFELanguage を実装するクラスを作る。
+            let clsid = match CLSIDFromProgID(w!("MSIME.Japan")) {
+                Ok(clsid) => clsid,
+                Err(exc) => {
+                    crate::debug!("IME: CLSIDFromProgID に失敗: {exc:?}");
+                    return None;
+                }
+            };
+            let language: IFELanguage =
+                match CoCreateInstance(&clsid, None::<&IUnknown>, CLSCTX_ALL) {
+                    Ok(language) => language,
+                    Err(exc) => {
+                        crate::debug!("IME: CoCreateInstance に失敗: {exc:?}");
+                        return None;
+                    }
+                };
+            if let Err(exc) = language.Open() {
+                crate::debug!("IME: Open に失敗: {exc:?}");
                 return None;
             }
-        };
-        let language: IFELanguage = match CoCreateInstance(&clsid, None::<&IUnknown>, CLSCTX_ALL) {
-            Ok(language) => language,
-            Err(exc) => {
-                crate::debug!("IME: CoCreateInstance に失敗: {exc:?}");
+            Some(Self {
+                language,
+                _com: com,
+            })
+        }
+    }
+
+    fn phonetic(&self, text: &str) -> Option<String> {
+        unsafe {
+            let input = BSTR::from(text);
+            let mut output = BSTR::new();
+            if let Err(exc) = self.language.GetPhonetic(&input, 1, -1, &mut output) {
+                crate::debug!("IME: GetPhonetic に失敗: {exc:?}");
                 return None;
             }
-        };
-        if let Err(exc) = language.Open() {
-            crate::debug!("IME: Open に失敗: {exc:?}");
-            return None;
-        }
-
-        let input = BSTR::from(text);
-        let mut output = BSTR::new();
-        let result = language.GetPhonetic(&input, 1, -1, &mut output);
-        let _ = language.Close();
-        if let Err(exc) = result {
-            crate::debug!("IME: GetPhonetic に失敗: {exc:?}");
-            return None;
-        }
-
-        let reading = String::from_utf16_lossy(&output);
-        if reading.is_empty() {
-            None
-        } else {
-            Some(reading)
+            let reading = String::from_utf16_lossy(&output);
+            if reading.is_empty() {
+                None
+            } else {
+                Some(reading)
+            }
         }
     }
 }
 
-#[cfg(not(windows))]
-fn lookup(_text: &str) -> Option<String> {
-    None
+#[cfg(windows)]
+impl Drop for ImeClient {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.language.Close();
+        }
+    }
+}
+
+/// COM を初期化したときだけ `CoUninitialize` する。
+#[cfg(windows)]
+struct ComGuard(bool);
+
+#[cfg(windows)]
+impl ComGuard {
+    fn init() -> Self {
+        // 既に別の apartment で初期化済み (RPC_E_CHANGED_MODE) でも
+        // そのまま IFELanguage を試す。失敗しても呼び出し側が諦める。
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+// 既に別の apartment で初期化済み (RPC_E_CHANGED_MODE) なら `CoInitializeEx` は
+// エラーを返すが、そのスレッドでは既に COM が使えるため続行する。
+
+/// IFELanguage はスレッド単位で開いたまま再利用する。
+///
+/// 以前は読み取得ごとに `CoCreateInstance` / `Open` / `Close` を繰り返して
+/// おり、漢字語が複数ある長文で 1 回あたり数百 ms の待ちが蓄積していた。
+#[cfg(windows)]
+enum ClientState {
+    Uninitialized,
+    Ready(ImeClient),
+    Unavailable,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static CLIENT: RefCell<ClientState> = const { RefCell::new(ClientState::Uninitialized) };
+}
+
+#[cfg(windows)]
+fn lookup_real(text: &str) -> Option<String> {
+    CLIENT.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if matches!(*state, ClientState::Uninitialized) {
+            *state = match ImeClient::new() {
+                Some(client) => ClientState::Ready(client),
+                None => ClientState::Unavailable,
+            };
+        }
+        match &*state {
+            ClientState::Ready(client) => client.phonetic(text),
+            ClientState::Unavailable | ClientState::Uninitialized => None,
+        }
+    })
 }
 
 #[cfg(all(test, windows))]
@@ -176,10 +352,15 @@ mod tests {
     #[test]
     #[ignore = "日本語 IME (IFELanguage) が必要"]
     fn reads_kanji_with_ime() {
-        let reading = reading("漢字").expect("IME から読みを取得できません");
+        enable_real_ime_for_test();
+        let reading = lookup_real("漢字").expect("IME から読みを取得できません");
         assert!(!reading.is_empty(), "{reading:?}");
         assert!(!reading.chars().any(is_kanji), "{reading:?}");
-        eprintln!("漢字 => {reading}");
+        // 同じスレッドでクライアントを再利用した 2 回目も取得できる。
+        let second = lookup_real("会議").expect("2 回目の読みを取得できません");
+        assert!(!second.is_empty(), "{second:?}");
+        assert!(!second.chars().any(is_kanji), "{second:?}");
+        eprintln!("漢字 => {reading} / 会議 => {second}");
     }
 
     #[test]
@@ -198,5 +379,31 @@ mod tests {
         assert!(cache.get("b").is_none(), "最も古い b が残っている");
         assert_eq!(cache.get("a"), Some(Some("A".to_string())));
         assert_eq!(cache.get("c"), Some(None), "None もキャッシュ対象");
+    }
+
+    #[test]
+    fn cached_only_miss_skips_lookup_and_does_not_populate() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("時刻")
+            .as_nanos();
+        let key = format!("漢字#{unique}");
+        let before = counters();
+        assert_eq!(reading_cached(&key), None);
+        let after_cached = counters();
+        assert_eq!(after_cached.misses - before.misses, 0);
+        assert_eq!(after_cached.skipped - before.skipped, 1);
+
+        // 省略してもキャッシュへは入れないので、通常取得では lookup が走る。
+        assert_eq!(reading(&key), None);
+        let after_full = counters();
+        assert_eq!(after_full.misses - after_cached.misses, 1);
+        assert_eq!(after_full.skipped - after_cached.skipped, 0);
+
+        // 2 回目は None もキャッシュヒットになる。
+        assert_eq!(reading(&key), None);
+        let after_hit = counters();
+        assert_eq!(after_hit.hits - after_full.hits, 1);
+        assert_eq!(after_hit.misses - after_full.misses, 0);
     }
 }

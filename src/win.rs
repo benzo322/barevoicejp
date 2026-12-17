@@ -5,7 +5,7 @@
 //! - クリップボード (`CF_UNICODETEXT`) の読み書き。
 //! - `SendInput` による単発の Ctrl+V。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
@@ -422,6 +422,21 @@ fn clipboard_owner() -> Option<HWND> {
     })
 }
 
+thread_local! {
+    /// `OpenClipboard` が失敗した回数 (直近の貼り付け経路の計測用)。
+    static CLIPBOARD_OPEN_RETRIES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// 直近の貼り付け経路のリトライ回数を数え始める。
+pub(crate) fn reset_clipboard_retries() {
+    CLIPBOARD_OPEN_RETRIES.with(|cell| cell.set(0));
+}
+
+/// 現在のスレッドで発生した `OpenClipboard` 失敗回数。
+pub(crate) fn clipboard_retry_count() -> u64 {
+    CLIPBOARD_OPEN_RETRIES.with(Cell::get)
+}
+
 /// クリップボードのオープン/クローズを RAII で管理する。
 struct ClipboardGuard;
 
@@ -436,6 +451,7 @@ impl ClipboardGuard {
             if unsafe { OpenClipboard(owner) } != 0 {
                 return Ok(Self);
             }
+            CLIPBOARD_OPEN_RETRIES.with(|cell| cell.set(cell.get() + 1));
             std::thread::sleep(Duration::from_millis(config::CLIPBOARD_OPEN_RETRY_MS));
         }
         Err(format!(

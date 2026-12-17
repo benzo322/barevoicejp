@@ -721,6 +721,18 @@ impl TextFormatter {
 
     /// 生の認識結果を整形して返す。空入力は空文字列。
     pub(crate) fn format(&self, text: &str) -> String {
+        self.format_with(text, true)
+    }
+
+    /// キャッシュ済みの IME 読みだけを使い、キャッシュミスでは IME を呼ばない。
+    ///
+    /// ライブプレビューの途中表示向け。重い IME 参照でワーカーを止めず、
+    /// 確定時の `format()` で改めて読みを解決する。
+    pub(crate) fn format_cached_ime(&self, text: &str) -> String {
+        self.format_with(text, false)
+    }
+
+    fn format_with(&self, text: &str, allow_ime_lookup: bool) -> String {
         if text.is_empty() {
             return String::new();
         }
@@ -735,9 +747,9 @@ impl TextFormatter {
             text = remove_ja_spaces(&text);
         }
         // 完全一致を先に適用し、登録済みの読みがファジー一致に奪われないようにする。
-        let (mut text, protected) = self.apply_exact_all(&text);
+        let (mut text, protected) = self.apply_exact_all(&text, allow_ime_lookup);
         if self.fuzzy
-            && let Some(replaced) = self.apply_fuzzy(&text, &protected)
+            && let Some(replaced) = self.apply_fuzzy(&text, &protected, allow_ime_lookup)
         {
             text = replaced;
         }
@@ -748,12 +760,12 @@ impl TextFormatter {
     /// 原文の完全一致と、音韻表現の完全一致を 1 回で適用する。
     ///
     /// 置換した範囲を返し、ファジー一致が同じ箇所を書き換えないようにする。
-    fn apply_exact_all(&self, text: &str) -> (String, Vec<(usize, usize)>) {
+    fn apply_exact_all(&self, text: &str, allow_ime_lookup: bool) -> (String, Vec<(usize, usize)>) {
         let chars: Vec<char> = text.chars().collect();
         let mut selected: Vec<(usize, usize, String)> = Vec::new();
         selected.extend(self.raw_exact_spans(&chars));
         if !self.exact_phonetic.is_empty() {
-            let phonetic = self.phoneticize(text);
+            let phonetic = self.phoneticize(text, allow_ime_lookup);
             selected.extend(self.phonetic_exact_spans(&phonetic));
         }
         if selected.is_empty() {
@@ -833,11 +845,16 @@ impl TextFormatter {
     }
 
     /// ファジー一致で置換した文字列を返す。置換が無ければ `None`。
-    fn apply_fuzzy(&self, text: &str, protected: &[(usize, usize)]) -> Option<String> {
+    fn apply_fuzzy(
+        &self,
+        text: &str,
+        protected: &[(usize, usize)],
+        allow_ime_lookup: bool,
+    ) -> Option<String> {
         if self.fuzzy_entries.is_empty() || text.is_empty() {
             return None;
         }
-        let phonetic = self.phoneticize(text);
+        let phonetic = self.phoneticize(text, allow_ime_lookup);
         let text_chars = &phonetic.chars;
         let text_len = text_chars.len();
         let original_chars: Vec<char> = text.chars().collect();
@@ -963,7 +980,7 @@ impl TextFormatter {
     }
 
     /// 認識結果を、英字・数字・漢数字をカナへ開いた音韻表現へ変換する。
-    fn phoneticize(&self, text: &str) -> PhoneticText {
+    fn phoneticize(&self, text: &str, allow_ime_lookup: bool) -> PhoneticText {
         let chars: Vec<char> = text.chars().collect();
         let mut out: Vec<char> = Vec::with_capacity(chars.len());
         let mut raw: Vec<char> = Vec::with_capacity(chars.len());
@@ -1005,7 +1022,11 @@ impl TextFormatter {
                 // 1 文字の漢字まで IME へ問い合わせると、通常の日本語で
                 // 呼び出しが増えすぎる。複数文字の語だけ読みを開く。
                 let reading = if run.chars().count() >= 2 {
-                    crate::ime::reading(&run)
+                    if allow_ime_lookup {
+                        crate::ime::reading(&run)
+                    } else {
+                        crate::ime::reading_cached(&run)
+                    }
                 } else {
                     None
                 };
@@ -2520,6 +2541,7 @@ mod tests {
     #[test]
     #[ignore = "日本語 IME (IFELanguage) が必要"]
     fn ime_expands_kanji_in_recognized_text() {
+        crate::ime::enable_real_ime_for_test();
         let words = vec![WordEntry {
             target: "感じ".to_string(),
             reading: Some("カンジ".to_string()),
@@ -2533,6 +2555,7 @@ mod tests {
     #[test]
     #[ignore = "日本語 IME (IFELanguage) が必要"]
     fn infers_kanji_reading_with_ime() {
+        crate::ime::enable_real_ime_for_test();
         assert_eq!(infer_reading("漢字", &[]), "カンジ");
         let words = vec![WordEntry {
             target: "漢字".to_string(),
@@ -2623,6 +2646,25 @@ mod tests {
             0
         );
         fs::remove_dir_all(&dir).expect("一時ディレクトリを削除");
+    }
+
+    #[test]
+    fn cached_ime_formatting_skips_lookup_misses() {
+        let words = vec![WordEntry {
+            target: "感じ".to_string(),
+            reading: Some("カンジ".to_string()),
+        }];
+        let f = TextFormatter::new(&[], &words, 80.0, true, true, true);
+        let before = crate::ime::counters();
+        let _ = f.format_cached_ime("龘龘");
+        let after_preview = crate::ime::counters();
+        assert_eq!(after_preview.misses - before.misses, 0);
+        assert_eq!(after_preview.skipped - before.skipped, 1);
+
+        let _ = f.format("龘龘");
+        let after_final = crate::ime::counters();
+        assert_eq!(after_final.misses - after_preview.misses, 1);
+        assert_eq!(after_final.skipped - after_preview.skipped, 0);
     }
 
     #[test]

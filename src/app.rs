@@ -15,6 +15,7 @@ use crate::clipboard::ClipboardRestore;
 use crate::config::{self, Config};
 use crate::engine::Engine;
 use crate::history::{self, History, HistoryEntry};
+use crate::ime;
 use crate::models;
 use crate::persistence::PersistQueue;
 use crate::preview::{LocalAgreement, PreviewSnapshot};
@@ -22,6 +23,7 @@ use crate::state::{
     AppState, HybridRelease, HybridState, PressOutcome, ReleaseOutcome, StateMachine, VisualState,
 };
 use crate::stats::{self, Stats};
+use crate::telemetry::{Telemetry, UtteranceEvent};
 use crate::text::{self, TextFormatter, WordEntry};
 use crate::vad::Vad;
 use crate::win;
@@ -136,6 +138,8 @@ pub(crate) struct Shared {
     persistence: Arc<PersistQueue>,
     /// クリップボード復元の遅延実行。
     clipboard: Arc<ClipboardRestore>,
+    /// 発話ごとの計測ログ (無効時は no-op)。
+    telemetry: Arc<Telemetry>,
     /// 発話中のプレビュー (確定・仮)。オーバーレイが読む。
     preview: Arc<Mutex<PreviewSnapshot>>,
     /// プレビュー内容の世代番号。オーバーレイは変化時だけ読む。
@@ -161,6 +165,7 @@ impl Shared {
         engine_error: Option<String>,
         persistence: Arc<PersistQueue>,
         clipboard: Arc<ClipboardRestore>,
+        telemetry: Arc<Telemetry>,
     ) -> Arc<Self> {
         text::ensure_hotwords_file(Path::new(text::HOTWORDS_PATH));
         text::ensure_words_file(Path::new(text::WORDS_PATH));
@@ -213,6 +218,7 @@ impl Shared {
             history: Mutex::new(History::load(Path::new(history::HISTORY_PATH))),
             persistence,
             clipboard,
+            telemetry,
             preview: Arc::new(Mutex::new(PreviewSnapshot::default())),
             preview_generation: Arc::new(AtomicU64::new(0)),
             content_revision: AtomicU64::new(0),
@@ -798,6 +804,7 @@ pub(crate) struct App {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
     persistence_worker: Option<JoinHandle<()>>,
+    telemetry_worker: Option<JoinHandle<()>>,
     ring: Arc<Mutex<RingBuffer>>,
     level: Arc<AtomicU32>,
     capture: Option<AudioCapture>,
@@ -829,6 +836,7 @@ impl App {
                 return Err(exc);
             }
         };
+        let (telemetry, telemetry_worker) = Telemetry::start_from_env();
         let shared = Shared::new(
             config,
             Arc::clone(&ring),
@@ -839,6 +847,7 @@ impl App {
             engine_error,
             persistence,
             clipboard,
+            telemetry,
         );
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
@@ -849,6 +858,7 @@ impl App {
             shared,
             worker: Some(worker),
             persistence_worker: Some(persistence_worker),
+            telemetry_worker,
             ring,
             level,
             capture,
@@ -934,6 +944,10 @@ impl App {
         self.capture = None;
         let _ = self.shared.tx.send(Job::Shutdown);
         if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        self.shared.telemetry.shutdown();
+        if let Some(worker) = self.telemetry_worker.take() {
             let _ = worker.join();
         }
         self.shared.clipboard.shutdown();
@@ -1042,15 +1056,22 @@ fn worker_loop(shared: Arc<Shared>, mut engine: Option<Engine>, rx: Receiver<Job
             Some(Job::CheckDictionaries) => shared.reload_if_changed(),
             Some(Job::Utterance(item)) => {
                 shared.clear_preview();
-                if let Some(session) = preview.take() {
+                let preview_summary = if let Some(session) = preview.take() {
                     info!(
                         "ライブプレビュー: キー離しで中断 (プレビュー推論 {} 回) → 最終推論へ",
                         session.decodes
                     );
+                    let summary = PreviewSummary {
+                        vad_ms: session.vad_ms,
+                        decodes: session.decodes,
+                    };
                     release_preview(Some(session), &mut vad_pool);
-                }
+                    Some(summary)
+                } else {
+                    None
+                };
                 match engine.as_ref() {
-                    Some(engine) => process(engine, &shared, &item),
+                    Some(engine) => process(engine, &shared, &item, preview_summary),
                     None => {
                         warn!(
                             "モデルが未準備のため推論できません。設定画面からダウンロードしてください。"
@@ -1096,6 +1117,13 @@ struct CachedVad {
     vad: Vad,
 }
 
+/// 発話中にライブプレビューが積み上げた計測値。
+#[derive(Clone, Copy, Debug, Default)]
+struct PreviewSummary {
+    vad_ms: f64,
+    decodes: u32,
+}
+
 /// ライブプレビューの 1 セッション。
 struct PreviewSession {
     vad: Vad,
@@ -1119,6 +1147,8 @@ struct PreviewSession {
     decodes: u32,
     /// 直近のプレビュー推論時間 (ms) の指数移動平均。
     infer_ema_ms: f64,
+    /// プレビュー中の VAD 処理に要した累積時間 (ms)。
+    vad_ms: f64,
 }
 
 impl PreviewSession {
@@ -1136,6 +1166,7 @@ impl PreviewSession {
             last: None,
             decodes: 0,
             infer_ema_ms: 0.0,
+            vad_ms: 0.0,
         }
     }
 
@@ -1252,7 +1283,9 @@ fn preview_tick(session: &mut PreviewSession, engine: &Engine, shared: &Shared) 
         return false;
     }
 
+    let vad_started = Instant::now();
     feed_vad(session, &shared.ring, position);
+    session.vad_ms += vad_started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
 
     // 無音が来ないまま区間が長引いた場合の安全弁。推論が遅いときは
     // 未確定区間の上限を縮め、確定済み VAD セグメント中心の更新へ寄せる。
@@ -1457,11 +1490,22 @@ fn format_preview(shared: &Shared, raw: &str) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
-    lock(&shared.formatter).format(raw).trim().to_string()
+    // プレビューはキャッシュ済みの読みだけを使い、重い IME 参照で詰まらせない。
+    lock(&shared.formatter)
+        .format_cached_ime(raw)
+        .trim()
+        .to_string()
+}
+
+fn rms_of(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
 /// 1 発話を推論し、整形してアクティブウィンドウへ貼り付ける。
-fn process(engine: &Engine, shared: &Shared, item: &Utterance) {
+fn process(engine: &Engine, shared: &Shared, item: &Utterance, preview: Option<PreviewSummary>) {
     let config = shared.snapshot();
     debug!(
         "最終推論を開始 (キーを離してから {:.0} ms)",
@@ -1477,77 +1521,145 @@ fn process(engine: &Engine, shared: &Shared, item: &Utterance) {
         thread::sleep(Duration::from_millis(config::WORKER_POLL_INTERVAL_MS));
     }
 
-    let audio = {
+    let raw_audio = {
         let ring = lock(&shared.ring);
         ring.read(item.start_sample, item.end_sample)
     };
-    if audio.is_empty() {
+    let model_name = models::model_name(&config.model);
+    let mut event = UtteranceEvent::new(
+        model_name.to_string(),
+        config.num_threads,
+        config.highpass,
+        config.sample_rate,
+    );
+    event.live_preview = config.live_preview;
+    event.preview_decodes = preview.map(|summary| summary.decodes).unwrap_or(0);
+    event.vad_ms = preview.map(|summary| summary.vad_ms).unwrap_or(0.0);
+    event.xruns = shared.xruns.load(Ordering::Relaxed);
+    if raw_audio.is_empty() {
         warn!("音声データを取得できませんでした");
+        shared.telemetry.emit(event, None, None, config.sample_rate);
         lock(&shared.state).abort();
         shared.settle_visual();
         return;
     }
-    let xruns = shared.xruns.load(Ordering::Relaxed);
-    if xruns > 0 {
-        debug!("オーディオ xruns: {xruns}");
+    if event.xruns > 0 {
+        debug!("オーディオ xruns: {}", event.xruns);
     }
 
-    let captured_seconds = audio.len() as f64 / config.sample_rate as f64;
-    let peak = audio
+    let sample_rate = config.sample_rate;
+    let captured_seconds = raw_audio.len() as f64 / sample_rate as f64;
+    event.raw_samples = raw_audio.len() as u64;
+    event.raw_peak = raw_audio
         .iter()
         .fold(0.0f32, |acc, sample| acc.max(sample.abs()));
-    if peak < config::SILENCE_PEAK_THRESHOLD {
+    event.raw_rms = rms_of(&raw_audio);
+    event.gate_passed = event.raw_rms >= crate::audio::auto_cut_threshold_rms();
+    if event.raw_peak < config::SILENCE_PEAK_THRESHOLD {
         warn!("マイク入力がほぼ無音です (デバイス設定を確認してください)");
     }
 
-    let audio = crate::audio::trim_and_pad(
-        &audio,
-        config.sample_rate,
+    let wants_wav = shared.telemetry.wants_wav();
+    let raw_wav = wants_wav.then(|| raw_audio.clone());
+    let preprocess_started = Instant::now();
+    let processed_audio = crate::audio::trim_and_pad(
+        &raw_audio,
+        sample_rate,
         config::TRIM_FRAME_MS,
         config::INFERENCE_PAD_MS,
         config::TRIM_SILENCE_RMS_THRESHOLD,
     );
+    event.preprocess_ms = preprocess_started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
+    event.processed_samples = processed_audio.len() as u64;
+    event.reduction_ratio = if event.raw_samples > 0 {
+        1.0 - event.processed_samples as f64 / event.raw_samples as f64
+    } else {
+        0.0
+    };
+    event.processed_rms = rms_of(&processed_audio);
+    let processed_wav = wants_wav.then(|| processed_audio.clone());
+
     let started = Instant::now();
-    let raw_text = engine.transcribe(&audio);
-    let infer_ms = started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
-    let rms = (audio.iter().map(|sample| sample * sample).sum::<f32>() / audio.len() as f32).sqrt();
+    let raw_text = engine.transcribe(&processed_audio);
+    event.asr_ms = started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
     info!(
         "推論時間: {:.1} ms (モデル={}, 音声 {:.2} 秒, RMS {:.4})",
-        infer_ms, config.model, captured_seconds, rms
+        event.asr_ms, config.model, captured_seconds, event.processed_rms
     );
     // 認識結果そのものはログへ残さない (音声内容の漏えいを防ぐ)。
-    debug!("生の認識結果: {} 文字", raw_text.chars().count());
+    event.raw_chars = raw_text.chars().count();
+    debug!("生の認識結果: {} 文字", event.raw_chars);
 
+    let ime_before = ime::counters();
+    let format_started = Instant::now();
     let formatted = lock(&shared.formatter).format(&raw_text);
+    event.format_ms = format_started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
+    let ime_after = ime::counters();
+    event.ime_hits = ime_after.hits - ime_before.hits;
+    event.ime_misses = ime_after.misses - ime_before.misses;
+    event.ime_skipped = ime_after.skipped - ime_before.skipped;
+    event.ime_ms = ime_after.lookup_ms - ime_before.lookup_ms;
+    if shared.telemetry.include_text() {
+        event.raw_text = Some(raw_text.clone());
+        event.text = Some(formatted.clone());
+    }
+
     if formatted.is_empty() {
         info!("認識結果: (空) — ペーストしません");
+        shared
+            .telemetry
+            .emit(event, raw_wav, processed_wav, config.sample_rate);
         lock(&shared.state).abort();
         shared.settle_visual();
         return;
     }
     let chars = stats::char_count(&formatted);
+    event.chars = chars as usize;
     info!("認識結果: {chars} 文字 (本文はログに残しません)");
 
     lock(&shared.state).begin_pasting();
     shared.settle_visual();
-    let pasted = paste(
+    let paste_started = Instant::now();
+    let paste_report = paste(
         &config,
         &formatted,
         item.released_at,
         item.target,
         &shared.clipboard,
     );
+    event.paste_ms = paste_started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
+    event.release_to_paste_ms =
+        item.released_at.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
+    event.pasted = paste_report.pasted;
+    event.clipboard_retries = paste_report.retries;
+    event.clipboard_write_failed = paste_report.write_failed;
+    event.clipboard_foreground_changed = paste_report.foreground_changed;
+    event.clipboard_restore_scheduled = paste_report.restore_scheduled;
+    event.clipboard_fallback = paste_report.write_failed || paste_report.restore_skipped;
     lock(&shared.state).finish_pasting();
     shared.settle_visual();
     // 履歴と統計のディスク書き込みは貼り付け完了後に writer へ渡す。
-    shared.record_history(&formatted, models::model_name(&config.model));
-    if pasted {
+    shared.record_history(&formatted, model_name);
+    if paste_report.pasted {
         // 貼り付けが成立した発話だけを実績に数える。
         shared.record_paste(chars);
     }
-    if pasted && config.sound_finish {
+    shared
+        .telemetry
+        .emit(event, raw_wav, processed_wav, config.sample_rate);
+    if paste_report.pasted && config.sound_finish {
         sound::play(config.sound_theme, sound::Cue::Finish, config.sound_volume);
     }
+}
+
+/// 貼り付け処理の結果とクリップボード復旧の状況。
+struct PasteReport {
+    pasted: bool,
+    write_failed: bool,
+    foreground_changed: bool,
+    restore_skipped: bool,
+    restore_scheduled: bool,
+    retries: u64,
 }
 
 /// クリップボードへ格納し、Ctrl+V を 1 回送る。
@@ -1559,7 +1671,16 @@ fn paste(
     released_at: Instant,
     target: usize,
     clipboard: &ClipboardRestore,
-) -> bool {
+) -> PasteReport {
+    win::reset_clipboard_retries();
+    let mut report = PasteReport {
+        pasted: false,
+        write_failed: false,
+        foreground_changed: false,
+        restore_skipped: false,
+        restore_scheduled: false,
+        retries: 0,
+    };
     // 以前の復元予約は新しい貼り付けで無効にする。
     let generation = clipboard.begin_write();
     let original = if config.restore_clipboard {
@@ -1567,6 +1688,7 @@ fn paste(
             Ok(original) => original,
             Err(exc) => {
                 warn!("クリップボードの退避をスキップ: {exc}");
+                report.restore_skipped = true;
                 None
             }
         }
@@ -1576,13 +1698,15 @@ fn paste(
 
     if let Err(exc) = clipboard.write_text(text) {
         error!("クリップボードへ書き込めません: {exc}");
+        report.write_failed = true;
         // 書き込みに失敗したときは、退避した元の内容を戻す。
         if let Some(original) = original.as_deref()
             && let Err(exc) = clipboard.write_text(original)
         {
             warn!("退避したクリップボードを復元できません: {exc}");
         }
-        return false;
+        report.retries = win::clipboard_retry_count();
+        return report;
     }
 
     // 推論中にユーザーが別のウィンドウへ切り替えた場合、そのまま Ctrl+V を
@@ -1594,7 +1718,9 @@ fn paste(
             "貼り付け先のウィンドウが変わったため Ctrl+V を送りません\
              （認識結果はクリップボードに残しました）"
         );
-        return false;
+        report.foreground_changed = true;
+        report.retries = win::clipboard_retry_count();
+        return report;
     }
     let paste_ok = match win::send_ctrl_v() {
         Ok(()) => {
@@ -1616,12 +1742,15 @@ fn paste(
         } else if let Some(original) = original {
             let delay = Duration::from_millis(config.clipboard_restore_delay_ms as u64);
             clipboard.schedule_restore(generation, original, delay);
+            report.restore_scheduled = true;
             debug!("クリップボードの復元を予約しました");
         } else {
             debug!("復元対象のテキストが無いためクリップボードを維持します");
         }
     }
-    paste_ok
+    report.pasted = paste_ok;
+    report.retries = win::clipboard_retry_count();
+    report
 }
 
 #[cfg(test)]
@@ -1705,6 +1834,7 @@ mod tests {
             None,
             persistence,
             clipboard,
+            Telemetry::disabled(),
         );
         let vad = Vad::create_with_model(&config, &root.join("assets/silero_vad.onnx"))
             .expect("VAD を初期化");
