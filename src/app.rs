@@ -119,6 +119,8 @@ pub(crate) struct Shared {
     hotwords_supported: AtomicBool,
     engine_ready: AtomicBool,
     engine_building: AtomicBool,
+    /// 終了処理へ入った。ワーカーは未処理ジョブを実行せず終了する。
+    shutting_down: AtomicBool,
     engine_error: Mutex<Option<String>>,
     /// 設定画面の読み自動補完の直近結果。
     reading_preview: Mutex<Option<ReadingPreview>>,
@@ -208,6 +210,7 @@ impl Shared {
             hotwords_supported: AtomicBool::new(hotwords_supported),
             engine_ready: AtomicBool::new(engine_ready),
             engine_building: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             engine_error: Mutex::new(engine_error),
             reading_preview: Mutex::new(None),
             visual: Arc::new(AtomicU8::new(VisualState::Idle as u8)),
@@ -225,6 +228,11 @@ impl Shared {
             update: Mutex::new(crate::update::UpdateState::default()),
             update_busy: AtomicBool::new(false),
         })
+    }
+
+    /// 終了処理中か。ワーカー・貼り付け経路の中断判定に使う。
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
     }
 
     /// 現在の設定のスナップショットを返す (UI・押下処理用)。
@@ -942,6 +950,9 @@ impl App {
     /// ワーカーとマイクを停止する。UI 終了時に一度だけ呼ぶ。
     pub(crate) fn shutdown(&mut self) {
         self.capture = None;
+        // 終了フラグを先に立て、キューに残っている推論・再初期化・貼り付けを
+        // 実行せずワーカーを終了させる。
+        self.shared.shutting_down.store(true, Ordering::SeqCst);
         let _ = self.shared.tx.send(Job::Shutdown);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -1011,6 +1022,9 @@ fn worker_loop(shared: Arc<Shared>, mut engine: Option<Engine>, rx: Receiver<Job
     // 変わったときだけ作り直す。
     let mut vad_pool: Option<CachedVad> = None;
     loop {
+        if shared.is_shutting_down() {
+            break;
+        }
         let job = match preview.as_ref() {
             Some(session) => {
                 let wait = session.next_tick.saturating_duration_since(Instant::now());
@@ -1026,6 +1040,9 @@ fn worker_loop(shared: Arc<Shared>, mut engine: Option<Engine>, rx: Receiver<Job
             },
         };
 
+        if shared.is_shutting_down() {
+            break;
+        }
         match job {
             Some(Job::Shutdown) => break,
             Some(Job::Reconfigure) => {
@@ -1310,10 +1327,8 @@ fn preview_tick(session: &mut PreviewSession, engine: &Engine, shared: &Shared) 
         && position > session.segment_start
         && position.saturating_sub(session.last_decode_end) >= min_new_samples
     {
-        let audio = {
-            let ring = lock(&shared.ring);
-            ring.read(session.segment_start, position)
-        };
+        let audio =
+            crate::audio::read_from_ring(shared.ring.as_ref(), session.segment_start, position);
         // 短すぎる断片はノイズや無音なので推論しない (約 200ms)。
         let min_samples = (config.sample_rate / 5) as usize;
         if audio.len() >= min_samples {
@@ -1348,10 +1363,7 @@ fn feed_vad(session: &mut PreviewSession, ring: &Arc<Mutex<RingBuffer>>, positio
     const FEED_SAMPLES: u64 = 3_200; // 16kHz で 200ms
     while session.fed_sample < position {
         let end = (session.fed_sample + FEED_SAMPLES).min(position);
-        let chunk = {
-            let ring = lock(ring);
-            ring.read(session.fed_sample, end)
-        };
+        let chunk = crate::audio::read_from_ring(ring.as_ref(), session.fed_sample, end);
         if chunk.is_empty() {
             break;
         }
@@ -1389,8 +1401,7 @@ fn finalize_segments(
         };
         let start = session.segment_start;
         let window = if end > start {
-            let ring = lock(ring);
-            ring.read(start, end)
+            crate::audio::read_from_ring(ring.as_ref(), start, end)
         } else {
             Vec::new()
         };
@@ -1506,6 +1517,12 @@ fn rms_of(samples: &[f32]) -> f32 {
 
 /// 1 発話を推論し、整形してアクティブウィンドウへ貼り付ける。
 fn process(engine: &Engine, shared: &Shared, item: &Utterance, preview: Option<PreviewSummary>) {
+    if shared.is_shutting_down() {
+        debug!("終了中のため最終推論を中断");
+        lock(&shared.state).abort();
+        shared.settle_visual();
+        return;
+    }
     let config = shared.snapshot();
     debug!(
         "最終推論を開始 (キーを離してから {:.0} ms)",
@@ -1521,10 +1538,14 @@ fn process(engine: &Engine, shared: &Shared, item: &Utterance, preview: Option<P
         thread::sleep(Duration::from_millis(config::WORKER_POLL_INTERVAL_MS));
     }
 
-    let raw_audio = {
-        let ring = lock(&shared.ring);
-        ring.read(item.start_sample, item.end_sample)
-    };
+    if shared.is_shutting_down() {
+        debug!("終了中のため音声切り出しを中断");
+        lock(&shared.state).abort();
+        shared.settle_visual();
+        return;
+    }
+    let raw_audio =
+        crate::audio::read_from_ring(shared.ring.as_ref(), item.start_sample, item.end_sample);
     let model_name = models::model_name(&config.model);
     let mut event = UtteranceEvent::new(
         model_name.to_string(),
@@ -1582,6 +1603,12 @@ fn process(engine: &Engine, shared: &Shared, item: &Utterance, preview: Option<P
     let started = Instant::now();
     let raw_text = engine.transcribe(&processed_audio);
     event.asr_ms = started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
+    if shared.is_shutting_down() {
+        info!("終了中のため認識結果を破棄します");
+        lock(&shared.state).abort();
+        shared.settle_visual();
+        return;
+    }
     info!(
         "推論時間: {:.1} ms (モデル={}, 音声 {:.2} 秒, RMS {:.4})",
         event.asr_ms, config.model, captured_seconds, event.processed_rms
@@ -1626,6 +1653,7 @@ fn process(engine: &Engine, shared: &Shared, item: &Utterance, preview: Option<P
         item.released_at,
         item.target,
         &shared.clipboard,
+        &shared.shutting_down,
     );
     event.paste_ms = paste_started.elapsed().as_secs_f64() * config::MS_PER_SECOND_F64;
     event.release_to_paste_ms =
@@ -1671,6 +1699,7 @@ fn paste(
     released_at: Instant,
     target: usize,
     clipboard: &ClipboardRestore,
+    shutting_down: &AtomicBool,
 ) -> PasteReport {
     win::reset_clipboard_retries();
     let mut report = PasteReport {
@@ -1681,6 +1710,10 @@ fn paste(
         restore_scheduled: false,
         retries: 0,
     };
+    if shutting_down.load(Ordering::SeqCst) {
+        debug!("終了中のため貼り付けを中断");
+        return report;
+    }
     // 以前の復元予約は新しい貼り付けで無効にする。
     let generation = clipboard.begin_write();
     let original = if config.restore_clipboard {
@@ -1713,6 +1746,11 @@ fn paste(
     // 送ると意図しないアプリへ文章を注入してしまう。録音終了時の前面
     // ウィンドウが変わっていたら送信せず、クリップボードにだけ残す。
     thread::sleep(Duration::from_millis(config.paste_delay_ms as u64));
+    if shutting_down.load(Ordering::SeqCst) {
+        debug!("終了中のため Ctrl+V を送りません");
+        report.retries = win::clipboard_retry_count();
+        return report;
+    }
     if win::foreground_window() != target {
         warn!(
             "貼り付け先のウィンドウが変わったため Ctrl+V を送りません\
@@ -1801,6 +1839,74 @@ mod tests {
             ..Config::default()
         };
         assert_ne!(base, VadKey::from_config(&config));
+    }
+
+    #[test]
+    fn shutdown_skips_queued_utterance_and_keeps_state() {
+        let (tx, rx) = channel();
+        let ring = Arc::new(Mutex::new(RingBuffer::new(16_000)));
+        let (persistence, persistence_worker) = PersistQueue::start().expect("永続化");
+        let clipboard = ClipboardRestore::start().expect("クリップボード復元");
+        let shared = Shared::new(
+            Config::default(),
+            ring,
+            Arc::new(AtomicU64::new(0)),
+            tx.clone(),
+            false,
+            true,
+            None,
+            persistence,
+            clipboard,
+            Telemetry::disabled(),
+        );
+        let now = Instant::now();
+        assert!(lock(&shared.state).begin_recording(now, Duration::ZERO, 0));
+        assert!(matches!(
+            lock(&shared.state).release(
+                now + Duration::from_millis(200),
+                0,
+                3_200,
+                Duration::from_millis(50)
+            ),
+            ReleaseOutcome::Captured { .. }
+        ));
+        assert_eq!(lock(&shared.state).state(), AppState::Processing);
+
+        shared.shutting_down.store(true, Ordering::SeqCst);
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::spawn(move || worker_loop(worker_shared, None, rx));
+        tx.send(Job::Utterance(Utterance {
+            start_sample: 0,
+            end_sample: 3_200,
+            released_at: now + Duration::from_millis(200),
+            target: 0,
+        }))
+        .expect("utterance");
+        tx.send(Job::Shutdown).expect("shutdown");
+        worker.join().expect("worker join");
+
+        // 終了フラグが立っていれば、キュー済みの発話を処理せず状態を触らない。
+        assert_eq!(lock(&shared.state).state(), AppState::Processing);
+        shared.persistence.shutdown();
+        let _ = persistence_worker.join();
+        shared.clipboard.shutdown();
+    }
+
+    #[test]
+    fn paste_is_cancelled_while_shutting_down() {
+        let clipboard = ClipboardRestore::start().expect("クリップボード復元");
+        let shutting_down = AtomicBool::new(true);
+        let report = paste(
+            &Config::default(),
+            "text",
+            Instant::now(),
+            0,
+            &clipboard,
+            &shutting_down,
+        );
+        assert!(!report.pasted);
+        assert!(!report.write_failed);
+        clipboard.shutdown();
     }
 
     /// 実モデルと VAD で、部分推論 → フレーズ確定まで進むこと。

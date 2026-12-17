@@ -18,6 +18,10 @@ use crate::config::{
 /// リサンプル時に余分に確保するサンプル数。
 const RESAMPLER_RESERVE_SAMPLES: usize = 2;
 
+/// リングバッファ読み取り時にロックを保持する 1 回あたりのサンプル数。
+/// オーディオコールバックがロック待ちで周期を超えないよう小さく区切る。
+const RING_READ_CHUNK_SAMPLES: usize = 1_024;
+
 // ---------------------------------------------------------------------------
 // 入力処理 (ゲイン・自動カット)
 // ---------------------------------------------------------------------------
@@ -181,9 +185,28 @@ impl RingBuffer {
         self.total += incoming as u64;
     }
 
-    /// 絶対サンプル番号 `[start, end)` をコピーして返す。
-    /// 保持範囲外は切り詰める (足りない場合は警告ログ)。
-    pub(crate) fn read(&self, start_sample: u64, end_sample: u64) -> Vec<f32> {
+    /// 読み取り範囲 `[start, end)` の長さと切り詰め情報を返す。
+    fn read_bounds(&self, start_sample: u64, end_sample: u64) -> Option<ReadBounds> {
+        let capacity = self.buffer.len();
+        let oldest = self.total.saturating_sub(capacity as u64);
+        let start = start_sample.max(oldest);
+        let end = end_sample.min(self.total);
+        if end <= start {
+            return None;
+        }
+        Some(ReadBounds {
+            start,
+            count: (end - start) as usize,
+            capacity,
+            oldest,
+            total: self.total,
+            truncated: start != start_sample || end != end_sample,
+        })
+    }
+
+    /// テスト用: 単一ロックで `[start, end)` をコピーする。
+    #[cfg(test)]
+    fn read(&self, start_sample: u64, end_sample: u64) -> Vec<f32> {
         let capacity = self.buffer.len();
         let oldest = self.total.saturating_sub(capacity as u64);
         let start = start_sample.max(oldest);
@@ -211,6 +234,81 @@ impl RingBuffer {
         }
         out
     }
+}
+
+/// リング読み取りの境界情報。
+struct ReadBounds {
+    start: u64,
+    count: usize,
+    capacity: usize,
+    oldest: u64,
+    total: u64,
+    truncated: bool,
+}
+
+/// `Mutex<RingBuffer>` からロック保持を短く区切って読み出す。
+///
+/// 推論ワーカーが長い発話を読むときも、オーディオコールバックがリングの
+/// ロック待ちで詰まらないよう、分割してコピーする。読み取り中に再初期化や
+/// 上書きが起きた場合は、その時点までのデータを返して警告する。
+pub(crate) fn read_from_ring(
+    ring: &Mutex<RingBuffer>,
+    start_sample: u64,
+    end_sample: u64,
+) -> Vec<f32> {
+    let bounds = {
+        let guard = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(bounds) = guard.read_bounds(start_sample, end_sample) else {
+            return Vec::new();
+        };
+        bounds
+    };
+    let mut out = vec![0.0f32; bounds.count];
+    let mut copied = 0usize;
+    while copied < bounds.count {
+        let chunk_len = (bounds.count - copied).min(RING_READ_CHUNK_SAMPLES);
+        let guard = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.buffer.len() != bounds.capacity {
+            crate::warn!(
+                "音声バッファが読み取り中に再初期化されました ({} / {} サンプル)",
+                copied,
+                bounds.count
+            );
+            out.truncate(copied);
+            break;
+        }
+        let chunk_start = bounds.start + copied as u64;
+        let chunk_end = chunk_start + chunk_len as u64;
+        let oldest = guard.total.saturating_sub(guard.buffer.len() as u64);
+        if chunk_end > guard.total || chunk_start < oldest {
+            crate::warn!(
+                "音声バッファが読み取り中に上書きされました ({} / {} サンプル)",
+                copied,
+                bounds.count
+            );
+            out.truncate(copied);
+            break;
+        }
+        let capacity = guard.buffer.len();
+        let index = (chunk_start % capacity as u64) as usize;
+        let first = chunk_len.min(capacity - index);
+        out[copied..copied + first].copy_from_slice(&guard.buffer[index..index + first]);
+        if chunk_len > first {
+            out[copied + first..copied + chunk_len]
+                .copy_from_slice(&guard.buffer[..chunk_len - first]);
+        }
+        copied += chunk_len;
+    }
+    if bounds.truncated && copied == bounds.count {
+        crate::warn!(
+            "音声バッファ範囲が不足 (要求 {}..{} / 利用可能 {}..{})",
+            start_sample,
+            end_sample,
+            bounds.oldest,
+            bounds.total
+        );
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -631,13 +729,16 @@ where
             smoothed += (rms - smoothed) * coefficient;
             level.store(smoothed.to_bits(), Ordering::Relaxed);
 
-            let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             match &mut resampler {
                 Some(resampler) => {
                     resampler.process_into(&mono, &mut resampled);
+                    let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     ring.push(&resampled);
                 }
-                None => ring.push(&mono),
+                None => {
+                    let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    ring.push(&mono);
+                }
             }
         },
         move |err| {
@@ -849,6 +950,19 @@ pub(crate) fn list_input_devices() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunked_ring_read_matches_wrapped_single_read() {
+        let mut ring = RingBuffer::new(10_000);
+        let values: Vec<f32> = (0..25_000).map(|value| value as f32).collect();
+        ring.push(&values);
+        let expected = ring.read(15_123, 24_900);
+        let truncated = ring.read(10_000, 25_000);
+        let ring = Mutex::new(ring);
+        assert_eq!(read_from_ring(&ring, 15_123, 24_900), expected);
+        assert_eq!(read_from_ring(&ring, 10_000, 25_000), truncated);
+        assert!(read_from_ring(&ring, 9_000, 9_500).is_empty());
+    }
 
     #[test]
     fn ring_buffer_wraps_and_truncates() {
