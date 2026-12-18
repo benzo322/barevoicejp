@@ -1010,7 +1010,7 @@ fn snapshot(
         })
         .collect::<Vec<_>>();
 
-    let words = &heavy.words;
+    let words = words_for_ui(&heavy.words);
 
     let model_source = if config.model_base_url.trim().is_empty() {
         models::official_source_label().to_string()
@@ -1088,6 +1088,14 @@ fn sync_update_notification(app: &App, notified: &mut Option<String>) {
         tray::notify_update(version);
         *notified = Some(version.to_string());
     }
+}
+
+/// 設定画面へ渡す単語辞書 (JS が `word.target` / `word.reading` で読む)。
+fn words_for_ui(words: &[(String, Option<String>)]) -> Vec<Value> {
+    words
+        .iter()
+        .map(|(target, reading)| json!({ "target": target, "reading": reading }))
+        .collect()
 }
 
 /// セルフアップデートの UI DTO。アセット URL はレンダラーへ渡さない。
@@ -1204,6 +1212,20 @@ mod tests {
         );
         assert_eq!(cache.state().history.len(), 1);
         assert_eq!(cache.state().history[0].text, "newer");
+    }
+
+    #[test]
+    fn words_dto_exposes_target_and_reading_objects() {
+        let words = vec![
+            ("GitHub".to_string(), Some("ギットハブ".to_string())),
+            ("自動語".to_string(), None),
+        ];
+        let dto = words_for_ui(&words);
+        assert_eq!(dto.len(), 2);
+        assert_eq!(dto[0]["target"], "GitHub");
+        assert_eq!(dto[0]["reading"], "ギットハブ");
+        assert_eq!(dto[1]["target"], "自動語");
+        assert!(dto[1]["reading"].is_null());
     }
 
     #[test]
