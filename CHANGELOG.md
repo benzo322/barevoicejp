@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.9.0
+
+日本語ASRモデル「Kanaria v1.0」を追加したリリース。
+
+### 追加
+
+- **Kanaria v1.0** — 日本語特化のRNN-Tモデルを5つ目のモデルとして追加。Hugging Face (`Parakeet-Inc/kanaria` の `v1.0` タグ) から `encoder.q8.onnx` / `decoder.onnx` / `joiner.onnx` / `tokens.txt` を取得し、サイズとSHA-256を検証して `models/Kanaria-v1.0-onnx/` へ配置する。設定画面のモデル一覧、`--model kanaria-v1.0`、`config.toml` から選択できる
+- **ライブプレビュー対応** — Kanaria v1.0 を SenseVoice / ReazonSpeech に続くライブプレビュー対応モデルに追加
+- **自前配布元** — Haas-ja と `decoder.onnx` / `joiner.onnx` / `tokens.txt` の名前が重なるため、カスタム配布元では Kanaria を `kanaria-v1.0/` サブディレクトリと専用の `checksums.sha256` に置けるようにした
+
 ## 0.8.0
 
 キーを離してから貼り付くまでの待ち時間を削り、長い発話の取りこぼしを修正した性能・信頼性のリリース。
