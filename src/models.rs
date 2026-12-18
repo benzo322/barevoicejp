@@ -19,7 +19,7 @@ use crate::config::{self, Config};
 ///
 /// `model_base_url` が空のときは、ここから直接 tar.bz2 を取得する。
 /// 別の配布元を使う場合は `config.toml` の `model_base_url` で上書きする。
-/// Haas-ja は `Package::Files` の `official_base` (Hugging Face) を使う。
+/// Haas-ja と Kanaria は `Package::Files` の `official_base` (Hugging Face) を使う。
 const OFFICIAL_RELEASE: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models";
 
 /// `model_base_url` 未設定時に設定画面へ表示する配布元の説明。
@@ -68,6 +68,39 @@ static HTTP_MANIFEST: LazyLock<ureq::Agent> = LazyLock::new(|| http_agent(Durati
 /// Haas-ja-v1.0 (int8/4bit 量子化) の公式配布元 (Hugging Face)。
 const HAAS_JA_OFFICIAL: &str =
     "https://huggingface.co/oboroge0/Haas-ja-v1.0-onnx-quantized/resolve/main";
+
+/// Kanaria v1.0 の公式配布元 (Hugging Face)。
+///
+/// `onnx/v1_0/` に encoder / decoder / joiner / tokens が直接置かれている。
+const KANARIA_OFFICIAL: &str = "https://huggingface.co/Parakeet-Inc/kanaria/resolve/v1.0/onnx/v1_0";
+
+/// Kanaria v1.0 の配布ファイル。
+///
+/// FP32 の `encoder.onnx` は 1 GB を超えるため、既定の軽量構成として
+/// 動的 INT8 の `encoder.q8.onnx` を取得する。decoder / joiner / tokens は
+/// FP32 版と共用。
+const KANARIA_FILES: [RemoteFile; 4] = [
+    RemoteFile {
+        name: "encoder.q8.onnx",
+        size: 264_416_316,
+        sha256: "462b7554baad4a64ec9272cfe5126904c296c5be7e6ca6ada9aa4709d33af115",
+    },
+    RemoteFile {
+        name: "decoder.onnx",
+        size: 11_796_276,
+        sha256: "c707b1ec5a984187731492ffe7fdcf71d07c3100d00994df95407dd0814b456b",
+    },
+    RemoteFile {
+        name: "joiner.onnx",
+        size: 10_748_942,
+        sha256: "d5adbd7cc44de800307c89b55dfc3f6aa7888b071c553e367618c563d5f9071e",
+    },
+    RemoteFile {
+        name: "tokens.txt",
+        size: 45_861,
+        sha256: "591d1ef10411dda0bda1d01c3d7f17d3e6b9bdf4127b617186fae724fd1ba254",
+    },
+];
 
 /// 直接配置するファイル 1 つ分の定義。
 struct RemoteFile {
@@ -152,6 +185,9 @@ enum Package {
     Files {
         /// `model_base_url` が空のときの公式ベース URL。
         official_base: &'static str,
+        /// カスタム配布元でファイルとマニフェストを置くサブディレクトリ。
+        /// 空なら `model_base_url` の直下。
+        custom_dir: &'static str,
         files: &'static [RemoteFile],
     },
 }
@@ -177,10 +213,18 @@ impl Package {
             Self::Files { official_base, .. } => official_base,
         }
     }
+
+    /// カスタム配布元でのサブディレクトリ。`Archive` と Haas-ja は空。
+    fn custom_dir(&self) -> &'static str {
+        match self {
+            Self::Archive(_) => "",
+            Self::Files { custom_dir, .. } => custom_dir,
+        }
+    }
 }
 
 /// 表示順に並べたモデル定義。
-pub(crate) const SPECS: [ModelSpec; 4] = [
+pub(crate) const SPECS: [ModelSpec; 5] = [
     ModelSpec {
         id: "sensevoice",
         name: "SenseVoice",
@@ -207,6 +251,7 @@ pub(crate) const SPECS: [ModelSpec; 4] = [
         subtitle: "日本語特化。int8量子化で軽量・省メモリ。",
         package: Package::Files {
             official_base: HAAS_JA_OFFICIAL,
+            custom_dir: "",
             files: &HAAS_JA_FILES,
         },
         size_label: "約 480 MB",
@@ -221,6 +266,20 @@ pub(crate) const SPECS: [ModelSpec; 4] = [
         package: Package::Archive(PARAKEET_JA_ARCHIVE),
         size_label: "約 470 MB",
         speed: 3,
+        accuracy: 5,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "kanaria-v1.0",
+        name: "Kanaria v1.0",
+        subtitle: "日本語特化。CPUで軽快に動く高精度モデル。",
+        package: Package::Files {
+            official_base: KANARIA_OFFICIAL,
+            custom_dir: "kanaria-v1.0",
+            files: &KANARIA_FILES,
+        },
+        size_label: "約 290 MB",
+        speed: 4,
         accuracy: 5,
         recommended: false,
     },
@@ -293,16 +352,28 @@ impl Source {
     fn file_url(&self, spec: &ModelSpec, name: &str) -> Option<String> {
         match self {
             Self::Official => Some(format!("{}/{name}", spec.package.official_base())),
-            Self::Http(base) => Some(format!("{base}/{name}")),
+            Self::Http(base) => {
+                let dir = spec.package.custom_dir();
+                if dir.is_empty() {
+                    Some(format!("{base}/{name}"))
+                } else {
+                    Some(format!("{base}/{dir}/{name}"))
+                }
+            }
             Self::File(_) => None,
         }
     }
 
     /// 配布元から SHA-256 マニフェストを読む。
-    fn manifest_text(&self) -> Result<String, String> {
+    fn manifest_text(&self, spec: &ModelSpec) -> Result<String, String> {
         match self {
             Self::Http(base) => {
-                let url = format!("{base}/{MANIFEST_FILE}");
+                let dir = spec.package.custom_dir();
+                let url = if dir.is_empty() {
+                    format!("{base}/{MANIFEST_FILE}")
+                } else {
+                    format!("{base}/{dir}/{MANIFEST_FILE}")
+                };
                 let response =
                     http_get(&HTTP_MANIFEST, &url).map_err(|exc| http_error(&url, exc))?;
                 let mut text = String::new();
@@ -327,7 +398,11 @@ impl Source {
             }
             Self::Official => Err(format!("公式配布元には {MANIFEST_FILE} がありません")),
             Self::File(dir) => {
-                let path = dir.join(MANIFEST_FILE);
+                let path = if spec.package.custom_dir().is_empty() {
+                    dir.join(MANIFEST_FILE)
+                } else {
+                    dir.join(spec.package.custom_dir()).join(MANIFEST_FILE)
+                };
                 let metadata = fs::metadata(&path).map_err(|exc| file_error(&path, exc))?;
                 if metadata.len() > MAX_MANIFEST_BYTES {
                     return Err(format!(
@@ -648,6 +723,7 @@ fn required_files_hint(id: &str) -> &'static str {
             "encoder.quantized.onnx, encoder.data, decoder.onnx, joiner.onnx, tokens.txt"
         }
         "parakeet-ja" => "model.int8.onnx (または model.onnx) と tokens.txt",
+        "kanaria-v1.0" => "encoder.q8.onnx, decoder.onnx, joiner.onnx, tokens.txt",
         _ => ".onnx モデルと tokens.txt",
     }
 }
@@ -787,7 +863,7 @@ fn run_download_with_cache(
             (archive_spec.sha256.to_string(), Some(archive_spec.size))
         }
         _ => {
-            let hashes = match manifest_hashes(&source) {
+            let hashes = match manifest_hashes(&source, spec) {
                 Ok(hashes) => hashes,
                 Err(exc) => {
                     fail(id, exc);
@@ -877,8 +953,8 @@ fn run_download_with_cache(
 }
 
 /// 配布元の SHA-256 マニフェストを読み、ファイル名 → ハッシュにする。
-fn manifest_hashes(source: &Source) -> Result<HashMap<String, String>, String> {
-    parse_sha256_manifest(&source.manifest_text()?)
+fn manifest_hashes(source: &Source, spec: &ModelSpec) -> Result<HashMap<String, String>, String> {
+    parse_sha256_manifest(&source.manifest_text(spec)?)
 }
 
 /// ONNX 等を 1 ファイルずつ取得し、一時ディレクトリから `dest` へ移す。
@@ -887,7 +963,7 @@ fn run_file_download(id: &str, spec: &ModelSpec, dest: &Path, source: &Source) {
     let total = files.iter().map(|file| file.size).sum::<u64>();
     let hashes = match source {
         Source::Official => None,
-        _ => match manifest_hashes(source) {
+        _ => match manifest_hashes(source, spec) {
             Ok(hashes) => Some(hashes),
             Err(exc) => {
                 fail(id, exc);
@@ -1050,7 +1126,11 @@ fn fetch(
             (Box::new(response.into_body().into_reader()), total)
         }
         Source::File(dir) => {
-            let path = dir.join(file_name);
+            let path = if spec.package.custom_dir().is_empty() {
+                dir.join(file_name)
+            } else {
+                dir.join(spec.package.custom_dir()).join(file_name)
+            };
             let file = File::open(&path).map_err(|exc| file_error(&path, exc))?;
             let total = file.metadata().map(|meta| meta.len()).unwrap_or(0);
             if total > MAX_ARCHIVE_BYTES {
@@ -1389,6 +1469,22 @@ mod tests {
                 "https://huggingface.co/oboroge0/Haas-ja-v1.0-onnx-quantized/resolve/main/encoder.quantized.onnx"
             )
         );
+        let kanaria = spec("kanaria-v1.0").expect("Kanaria の定義");
+        assert_eq!(
+            Source::Official
+                .file_url(kanaria, "encoder.q8.onnx")
+                .as_deref(),
+            Some(
+                "https://huggingface.co/Parakeet-Inc/kanaria/resolve/v1.0/onnx/v1_0/encoder.q8.onnx"
+            )
+        );
+        // カスタム配布元では Haas-ja とファイル名が重なるためサブディレクトリへ分ける。
+        assert_eq!(
+            Source::Http("https://models.example/models".to_string())
+                .file_url(kanaria, "decoder.onnx")
+                .as_deref(),
+            Some("https://models.example/models/kanaria-v1.0/decoder.onnx")
+        );
         assert!(Source::parse("relative/models").is_err());
         assert!(Source::parse("htps://typo/models").is_err());
     }
@@ -1568,7 +1664,7 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  models/other.t
         });
 
         let source = Source::Http(format!("http://{address}"));
-        let manifest = source.manifest_text().expect("manifest");
+        let manifest = source.manifest_text(&SPECS[0]).expect("manifest");
         let hashes = parse_sha256_manifest(&manifest).expect("manifest parse");
         let expected = hashes.get(archive_name).expect("entry");
         let archive = dir.join(archive_name);
@@ -1778,6 +1874,7 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  models/other.t
             subtitle: "",
             package: Package::Files {
                 official_base: "https://example.invalid",
+                custom_dir: "",
                 files,
             },
             size_label: "",
@@ -1811,7 +1908,7 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  models/other.t
         let address = listener.local_addr().expect("アドレス");
         drop(listener);
         let error = Source::Http(format!("http://{address}"))
-            .manifest_text()
+            .manifest_text(&SPECS[0])
             .expect_err("接続失敗");
         assert!(error.contains("モデル配布元に接続できません"), "{error}");
     }
@@ -1880,14 +1977,78 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  models/other.t
                 assert!(archive.size > 0, "{}", archive.name);
             }
         }
-        // Haas-ja は個別ファイル側で SHA-256 を固定している。
-        assert!(
-            spec("haas-ja-v1.0")
-                .expect("Haas の定義")
-                .package
-                .archive()
-                .is_none()
+        // Haas-ja と Kanaria は個別ファイル側で SHA-256 を固定している。
+        for id in ["haas-ja-v1.0", "kanaria-v1.0"] {
+            let spec = spec(id).expect("定義");
+            assert!(spec.package.archive().is_none(), "{id}");
+            assert!(!spec.package.files().is_empty(), "{id}");
+            for file in spec.package.files() {
+                assert_eq!(file.sha256.len(), 64, "{id}/{}", file.name);
+                assert!(
+                    file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                    "{id}/{}",
+                    file.name
+                );
+                assert!(file.size > 0, "{id}/{}", file.name);
+            }
+        }
+    }
+
+    #[test]
+    fn recognizes_kanaria_layout() {
+        let dir = temp_dir("kanaria-installed");
+        for name in [
+            "encoder.q8.onnx",
+            "decoder.onnx",
+            "joiner.onnx",
+            "tokens.txt",
+        ] {
+            fs::write(dir.join(name), b"").expect("ダミーファイル作成");
+        }
+        assert!(installed_at(&dir, "kanaria-v1.0"));
+
+        fs::remove_file(dir.join("tokens.txt")).expect("tokens 削除");
+        assert!(!installed_at(&dir, "kanaria-v1.0"));
+
+        fs::remove_dir_all(dir).expect("後片付け");
+    }
+
+    #[test]
+    fn custom_source_reads_kanaria_subdirectory() {
+        let dir = temp_dir("kanaria-subdir");
+        let source_dir = dir.join("source");
+        let model_dir = source_dir.join("kanaria-v1.0");
+        let dest = dir.join("installed");
+        fs::create_dir_all(&model_dir).expect("source");
+        let spec = spec("kanaria-v1.0").expect("Kanaria の定義");
+
+        let mut manifest = String::new();
+        for file in spec.package.files() {
+            let data = format!("dummy-{}", file.name);
+            fs::write(model_dir.join(file.name), data.as_bytes()).expect("source file");
+            manifest.push_str(&format!("{}  {}\n", sha256_hex(data.as_bytes()), file.name));
+        }
+        fs::write(model_dir.join(MANIFEST_FILE), manifest).expect("manifest");
+
+        run_download_with_cache(
+            spec.id,
+            spec,
+            &dest,
+            &source_dir.to_string_lossy(),
+            &dir.join("cache"),
         );
+
+        for file in spec.package.files() {
+            assert_eq!(
+                fs::read_to_string(dest.join(file.name)).expect("installed"),
+                format!("dummy-{}", file.name)
+            );
+        }
+        let state = download_state(spec.id);
+        assert_eq!(state.phase, Phase::Done);
+        assert!(state.error.is_none(), "{:?}", state.error);
+
+        fs::remove_dir_all(dir).expect("後片付け");
     }
 
     #[test]

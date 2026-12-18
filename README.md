@@ -23,8 +23,8 @@ AIと壁打ちするとき、キーボードで打つのが面倒になったの
 - **完全ローカル** — 音声はメモリ上のバッファにしか置かず、ディスクへ書き出さない
 - **押して話すだけ** — 右 Alt を押している間だけ録音。離すと貼り付く。キーは変更できる
 - **2回押しで固定** — 300ms 以内に2回押すと録音が固定され、手を離しても続く。止めるときは1回押す
-- **ライブプレビュー** — 話している間、認識途中のテキストを画面下部のHUDへ逐次表示。確定する前から自分の言葉が見える（SenseVoice / ReazonSpeech、設定でON）
-- **4種類のモデル** — 日本語特化の高精度モデルから多言語対応まで。初回起動か設定画面から取得する
+- **ライブプレビュー** — 話している間、認識途中のテキストを画面下部のHUDへ逐次表示。確定する前から自分の言葉が見える（SenseVoice / ReazonSpeech / Kanaria v1.0、設定でON）
+- **5種類のモデル** — 日本語特化の高精度モデルから多言語対応まで。初回起動か設定画面から取得する
 - **日本語向けの整形** — タグ除去、空白の正規化、辞書置換、英日境界のスペース補正
 - **辞書のホットリロード** — `words.txt` / `replacements.json` を保存すると次の発話から効く
 - **常駐UI** — タスクトレイ、グループ付きサイドバーの設定画面、録音レベルを出すフローティングバー、通知音4テーマ
@@ -67,7 +67,7 @@ SmartScreen の警告が出たら「詳細情報」→「実行」。手順と S
 
 貼り付けは `Ctrl+V` 固定。`--paste-modifier` に `ctrl` 以外を渡すと警告が出る。200ms 未満の押下は誤操作として捨てる。
 
-ライブプレビューは SenseVoice / ReazonSpeech のみ対応する。Parakeet JA と Haas-ja は推論が重いため対象外で、ONにしていても通常の録音・貼り付けとして動作する。
+ライブプレビューは SenseVoice / ReazonSpeech / Kanaria v1.0 が対応する。Parakeet JA と Haas-ja は推論が重いため対象外で、ONにしていても通常の録音・貼り付けとして動作する。
 
 ![オンボーディング](docs/images/onboarding.png)
 
@@ -79,10 +79,11 @@ SmartScreen の警告が出たら「詳細情報」→「実行」。手順と S
 | `reazonspeech` | ReazonSpeech | 680 MB | ★★★★☆ | ★★★★★ | 日本語特化。長い発話に強い |
 | `haas-ja-v1.0` | Haas-ja v1.0 | 480 MB | ★★★★☆ | ★★★★★ | 日本語特化。量子化で省メモリ |
 | `parakeet-ja` | Parakeet JA | 470 MB | ★★★☆☆ | ★★★★★ | NeMo Parakeet。日本語特化の高精度モデル。推論は重く、ライブプレビュー対象外 |
+| `kanaria-v1.0` | Kanaria v1.0 | 290 MB | ★★★★☆ | ★★★★★ | 日本語特化。CPUで軽快に動く高精度モデル |
 
-★5つが最速・最高精度。本体はアプリに同梱せず、初回起動後に取得する。既定の配布元は sherpa-onnx の GitHub Releases（Haas-ja だけ Hugging Face）。
+★5つが最速・最高精度。本体はアプリに同梱せず、初回起動後に取得する。既定の配布元は sherpa-onnx の GitHub Releases（Haas-ja と Kanaria v1.0 は Hugging Face）。
 
-言語の切り替えは SenseVoice のみ対応する（ReazonSpeech / Haas-ja / Parakeet JA は日本語）。
+言語の切り替えは SenseVoice のみ対応する（ReazonSpeech / Haas-ja / Parakeet JA / Kanaria v1.0 は日本語）。
 
 Whisper 系（`whisper-base` / `whisper-small` / `whisper-turbo`）は 0.4.0 で廃止した。既存の設定がWhisperを指している場合は、次回起動時に ReazonSpeech へ自動で切り替わる。
 

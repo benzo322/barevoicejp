@@ -1217,7 +1217,7 @@ fn start_preview(
     }
     if !config::supports_live_preview(&config.model) {
         debug!(
-            "ライブプレビューは {} では使用しません (SenseVoice / ReazonSpeech のみ)",
+            "ライブプレビューは {} では使用しません (SenseVoice / ReazonSpeech / Kanaria v1.0 のみ)",
             config.model
         );
         return None;

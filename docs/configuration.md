@@ -18,7 +18,7 @@
 | `sound_volume` | `0.55` | 通知音の音量（0.0〜1.0） |
 | `sound_theme` | `soft` | `soft` / `pop` / `chime` / `subtle` |
 | `floating_bar` | `true` | フローティングバーを表示 |
-| `live_preview` | `false` | 発話中に VAD + 逐次再推論で仮テキストを更新（SenseVoice / ReazonSpeech のみ） |
+| `live_preview` | `false` | 発話中に VAD + 逐次再推論で仮テキストを更新（SenseVoice / ReazonSpeech / Kanaria v1.0 のみ） |
 | `preview_log_text` | `false` | ライブプレビューの認識本文をデバッグログへ出す |
 | `input_gain` | `1.0` | ソフト側の入力ゲイン（0.2〜3.0）。サンプルへ掛けてから ±1.0 にクランプする |
 
@@ -34,7 +34,7 @@ BAREVoiceJP [オプション]
 
 | オプション | 既定値 | 内容 |
 |---|---|---|
-| `--model NAME` | `sensevoice` | `sensevoice` / `reazonspeech` / `haas-ja-v1.0` / `parakeet-ja` |
+| `--model NAME` | `sensevoice` | `sensevoice` / `reazonspeech` / `haas-ja-v1.0` / `parakeet-ja` / `kanaria-v1.0` |
 | `--model-dir DIR` | `%APPDATA%\BAREVoiceJP\models/<name>` | モデルのディレクトリ |
 | `--hotkey KEY` | `alt_r` | 録音キー |
 | `--device SPEC` | 既定デバイス | 入力デバイス番号、または名前の一部 |
@@ -50,7 +50,7 @@ BAREVoiceJP [オプション]
 | `--paste-modifier MOD` | `ctrl` | 貼り付けの修飾キー。`ctrl` 以外は警告が出て無視される |
 | `--restore-clipboard` / `--no-restore-clipboard` | OFF | 貼り付け後に元のクリップボードを復元 |
 | `--itn` / `--no-itn` | ON | SenseVoice の逆テキスト正規化 |
-| `--live-preview` / `--no-live-preview` | OFF | 発話中の逐次プレビュー（SenseVoice / ReazonSpeech のみ） |
+| `--live-preview` / `--no-live-preview` | OFF | 発話中の逐次プレビュー（SenseVoice / ReazonSpeech / Kanaria v1.0 のみ） |
 | `--preview-log-text` | OFF | プレビューの認識本文をデバッグログへ出す。`--debug` と併用。有効にすると本文がログに残る |
 | `--fuzzy` | ON | 辞書のあいまい一致を有効化 |
 | `--no-fuzzy` | — | あいまい一致を無効化（完全一致のみ） |

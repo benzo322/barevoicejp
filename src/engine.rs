@@ -1,7 +1,8 @@
 //! sherpa-onnx C-API の最小 FFI バインディングと推論エンジン。
 //!
 //! `include/sherpa-onnx/c-api/c-api.h` の構造体レイアウトをそのまま写し、
-//! SenseVoice / ReazonSpeech / Haas-ja (transducer) のオフライン認識を扱う。
+//! SenseVoice / ReazonSpeech / Haas-ja / Kanaria (transducer) の
+//! オフライン認識を扱う。
 
 use std::ffi::{CStr, CString, c_char};
 use std::fs;
@@ -354,9 +355,10 @@ impl Engine {
             "reazonspeech" => Self::reazonspeech(config),
             "haas-ja-v1.0" => Self::haas(config),
             "parakeet-ja" => Self::parakeet(config),
+            "kanaria-v1.0" => Self::kanaria(config),
             other => Err(format!(
                 "不明なモデル種別です: {other} \
-                 (sensevoice / reazonspeech / haas-ja-v1.0 / parakeet-ja)"
+                 (sensevoice / reazonspeech / haas-ja-v1.0 / parakeet-ja / kanaria-v1.0)"
             )),
         }
     }
@@ -546,6 +548,46 @@ impl Engine {
         crate::info!(
             "モデル準備完了 (Haas-ja / feature_dim={}, threads={}, provider={})",
             config::HAAS_FEATURE_DIM,
+            config.num_threads,
+            config.provider
+        );
+        Ok(Self {
+            recognizer,
+            sample_rate: config.sample_rate as i32,
+            hotwords_supported: false,
+        })
+    }
+
+    fn kanaria(config: &Config) -> Result<Self, String> {
+        let dir = config.model_dir_for("kanaria-v1.0");
+        let (encoder, decoder, joiner, tokens) = resolve_kanaria_files(&dir)?;
+        crate::info!(
+            "Kanaria v1.0 モデル読み込み: {}",
+            encoder.parent().unwrap_or(&dir).display()
+        );
+        // Kanaria の encoder には model_type メタデータが無い。sherpa-onnx の
+        // 自動判定は model_type 必須のため、transducer 実装を明示して回避する。
+        let recognizer = create_transducer(
+            config,
+            &encoder,
+            &decoder,
+            &joiner,
+            &tokens,
+            Some("transducer"),
+            config::FEATURE_DIM,
+        )
+        .map_err(|exc| {
+            format!(
+                "Kanaria v1.0 モデルの初期化に失敗しました: {}\n\
+                 \x20 provider={} / num_threads={}\n\
+                 \x20 詳細: {exc}",
+                dir.display(),
+                config.provider,
+                config.num_threads
+            )
+        })?;
+        crate::info!(
+            "モデル準備完了 (Kanaria v1.0 / threads={}, provider={})",
             config.num_threads,
             config.provider
         );
@@ -979,6 +1021,49 @@ fn resolve_haas_files(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf)
     ))
 }
 
+/// Kanaria v1.0 (RNN-T) の encoder/decoder/joiner/tokens を探す。
+///
+/// 配布ファイルは `encoder.q8.onnx` / `decoder.onnx` / `joiner.onnx` /
+/// `tokens.txt` の 4 つ。
+fn resolve_kanaria_files(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
+    let base = if dir.is_file() {
+        dir.parent().unwrap_or(Path::new(".")).to_path_buf()
+    } else {
+        dir.to_path_buf()
+    };
+    let encoder = base.join("encoder.q8.onnx");
+    let decoder = base.join("decoder.onnx");
+    let joiner = base.join("joiner.onnx");
+    let tokens = base.join("tokens.txt");
+    let expected = [
+        ("encoder", &encoder),
+        ("decoder", &decoder),
+        ("joiner", &joiner),
+        ("tokens", &tokens),
+    ];
+    let missing: Vec<String> = expected
+        .iter()
+        .filter(|(_, path)| !path.is_file())
+        .map(|(name, path)| {
+            format!(
+                "{name}: {}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )
+        })
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "Kanaria v1.0 モデルが見つかりません: {}\n\
+             不足ファイル: {}\n\
+             次のいずれかで用意してください:\n{MODEL_DOWNLOAD_HINT}\
+             または --model-dir /path/to/model-dir を指定してください。",
+            base.display(),
+            missing.join(", ")
+        ));
+    }
+    Ok((encoder, decoder, joiner, tokens))
+}
+
 /// モデル未配置時の案内。外部 URL は示さず、配布元の設定を促す。
 const MODEL_DOWNLOAD_HINT: &str = "\
   設定画面の「モデル」タブからダウンロードしてください。\n\
@@ -1039,8 +1124,9 @@ fn create_sense_voice(config: &Config, model: &Path, tokens: &Path) -> Result<Re
 
 /// Transducer 用の C 設定を組み立てて認識器を作る。
 ///
-/// ReazonSpeech は既定の Zipformer として `model_type` を渡さず 80 次元、
-/// Haas-ja は NeMo transducer として 128 次元を要求する。
+/// ReazonSpeech は encoder のメタデータから自動判定させて 80 次元、
+/// Haas-ja は NeMo transducer として 128 次元を要求する。Kanaria は
+/// encoder に `model_type` メタデータが無いため `transducer` を明示する。
 fn create_transducer(
     config: &Config,
     encoder: &Path,
@@ -1284,6 +1370,52 @@ mod tests {
         assert!(model.ends_with("model.onnx"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_kanaria_files_requires_all_four_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "BAREVoiceJP-kanaria-resolve-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("一時ディレクトリ作成");
+        for name in ["encoder.q8.onnx", "decoder.onnx", "joiner.onnx"] {
+            fs::write(dir.join(name), b"").expect("ダミーファイル作成");
+        }
+        let error = resolve_kanaria_files(&dir).expect_err("tokens.txt 不足");
+        assert!(error.contains("tokens.txt"), "{error}");
+
+        fs::write(dir.join("tokens.txt"), b"").expect("tokens 作成");
+        let (encoder, decoder, joiner, tokens) =
+            resolve_kanaria_files(&dir).expect("Kanaria ファイル解決");
+        assert!(encoder.ends_with("encoder.q8.onnx"));
+        assert!(decoder.ends_with("decoder.onnx"));
+        assert!(joiner.ends_with("joiner.onnx"));
+        assert!(tokens.ends_with("tokens.txt"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "実モデルと sherpa-onnx DLL が必要"]
+    fn transcribes_kanaria_v1_wav() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let model_dir = root.join("models/Kanaria-v1.0-onnx");
+        let config = Config {
+            model: "kanaria-v1.0".to_string(),
+            kanaria_model_dir: model_dir,
+            ..Config::default()
+        };
+        let engine = Engine::build(&config).expect("エンジン初期化");
+        let wav = std::fs::read(
+            root.join("models/sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01/test_wavs/1.wav"),
+        )
+        .expect("1.wav を読めません");
+        let samples = parse_wav(&wav);
+        let text = engine.transcribe(&samples);
+        eprintln!("text={text:?}");
+        assert!(text.contains("気象庁"), "text={text:?}");
     }
 
     #[test]

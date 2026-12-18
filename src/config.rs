@@ -13,10 +13,16 @@ const SENSEVOICE_DIR_NAME: &str = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-
 const REAZONSPEECH_DIR_NAME: &str = "sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01";
 const HAAS_JA_DIR_NAME: &str = "Haas-ja-v1.0-onnx";
 const PARAKEET_JA_DIR_NAME: &str = "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8";
+const KANARIA_DIR_NAME: &str = "Kanaria-v1.0-onnx";
 
 /// UI と CLI が受け付けるモデル ID。
-pub(crate) const MODEL_IDS: [&str; 4] =
-    ["sensevoice", "reazonspeech", "haas-ja-v1.0", "parakeet-ja"];
+pub(crate) const MODEL_IDS: [&str; 5] = [
+    "sensevoice",
+    "reazonspeech",
+    "haas-ja-v1.0",
+    "parakeet-ja",
+    "kanaria-v1.0",
+];
 
 /// 廃止した Whisper 系の設定を読み込んだときの移行先。
 pub(crate) const FALLBACK_MODEL: &str = "reazonspeech";
@@ -27,6 +33,7 @@ pub(crate) fn model_dir_name(model: &str) -> &'static str {
         "reazonspeech" => REAZONSPEECH_DIR_NAME,
         "haas-ja-v1.0" => HAAS_JA_DIR_NAME,
         "parakeet-ja" => PARAKEET_JA_DIR_NAME,
+        "kanaria-v1.0" => KANARIA_DIR_NAME,
         _ => SENSEVOICE_DIR_NAME,
     }
 }
@@ -40,7 +47,7 @@ pub(crate) const CONFIG_PATH: &str = "config.toml";
 // ユーザーが CLI / `Config` から変更する値は `Config` に置き、ここには
 // 実装上の固定値 (モデル仕様・無音判定・再試行回数など) を集約する。
 // ---------------------------------------------------------------------------
-/// 既定モデル (SenseVoice / ReazonSpeech) の特徴量次元。
+/// 既定モデル (SenseVoice / ReazonSpeech / Kanaria) の特徴量次元。
 pub(crate) const FEATURE_DIM: i32 = 80;
 /// Haas-ja-v1.0 (NeMo transducer) の特徴量次元。
 pub(crate) const HAAS_FEATURE_DIM: i32 = 128;
@@ -117,9 +124,10 @@ pub(crate) const PREVIEW_MIN_NEW_AUDIO_MS: u64 = 100;
 pub(crate) const PREVIEW_INFER_COOLDOWN_MS: u64 = 40;
 /// ライブプレビューとして扱うモデルか。
 ///
-/// 速度が足りないモデルは対象外。現状は SenseVoice / ReazonSpeech のみ。
+/// 速度が足りないモデルは対象外。現状は SenseVoice / ReazonSpeech /
+/// Kanaria v1.0 のみ。
 pub(crate) fn supports_live_preview(model: &str) -> bool {
-    matches!(model, "sensevoice" | "reazonspeech")
+    matches!(model, "sensevoice" | "reazonspeech" | "kanaria-v1.0")
 }
 /// ミリ秒と秒の換算。
 pub(crate) const MS_PER_SECOND: u64 = 1_000;
@@ -397,6 +405,7 @@ pub(crate) struct Config {
     pub(crate) reazonspeech_model_dir: PathBuf,
     pub(crate) haas_model_dir: PathBuf,
     pub(crate) parakeet_model_dir: PathBuf,
+    pub(crate) kanaria_model_dir: PathBuf,
     pub(crate) num_threads: i32,
     pub(crate) provider: String,
     pub(crate) language: String,
@@ -473,6 +482,7 @@ impl Default for Config {
             reazonspeech_model_dir: default_model_dir(REAZONSPEECH_DIR_NAME),
             haas_model_dir: default_model_dir(HAAS_JA_DIR_NAME),
             parakeet_model_dir: default_model_dir(PARAKEET_JA_DIR_NAME),
+            kanaria_model_dir: default_model_dir(KANARIA_DIR_NAME),
             num_threads: DEFAULT_NUM_THREADS,
             provider: "cpu".to_string(),
             language: "ja".to_string(),
@@ -558,6 +568,7 @@ impl Config {
             "reazonspeech" => self.reazonspeech_model_dir.clone(),
             "haas-ja-v1.0" => self.haas_model_dir.clone(),
             "parakeet-ja" => self.parakeet_model_dir.clone(),
+            "kanaria-v1.0" => self.kanaria_model_dir.clone(),
             _ => self.sensevoice_model_dir.clone(),
         }
     }
@@ -765,12 +776,12 @@ pub(crate) struct Cli {
 pub(crate) const HELP: &str = "\
 使い方: BAREVoiceJP [オプション]
 
-SenseVoice / ReazonSpeech / Haas-ja を使う Push-to-Talk 音声入力 (Windows)
+SenseVoice / ReazonSpeech / Haas-ja / Parakeet / Kanaria を使う Push-to-Talk 音声入力 (Windows)
 
 オプション:
   -h, --help                 このヘルプを表示して終了
   --model NAME               推論モデル: sensevoice (既定), reazonspeech,
-                             haas-ja-v1.0, parakeet-ja
+                             haas-ja-v1.0, parakeet-ja, kanaria-v1.0
   --model-dir DIR            選択したモデルのディレクトリ
   --hotkey KEY               押している間だけ録音するキー (既定: alt_r)
   --paste-modifier MOD       貼り付けの修飾キー (既定: ctrl)
@@ -789,7 +800,7 @@ SenseVoice / ReazonSpeech / Haas-ja を使う Push-to-Talk 音声入力 (Windows
   --itn / --no-itn           SenseVoice の逆テキスト正規化 (既定: ON)
   --live-preview / --no-live-preview
                              発話中に VAD + 逐次再推論で仮テキストを表示
-                             (SenseVoice / ReazonSpeech 限定、既定: OFF)
+                             (SenseVoice / ReazonSpeech / Kanaria 限定、既定: OFF)
   --preview-log-text         ライブプレビューの本文をデバッグログへ出す
                              (既定: OFF。--debug と併用。認識本文がログに残る)
   --fuzzy                    あいまい一致を有効化 (既定: ON)
@@ -842,7 +853,7 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli,
                 let value = take_value("--model")?;
                 if !MODEL_IDS.contains(&value.as_str()) {
                     return Err(format!(
-                        "--model は sensevoice / reazonspeech / haas-ja-v1.0 / parakeet-ja のいずれかです: {value}"
+                        "--model は sensevoice / reazonspeech / haas-ja-v1.0 / parakeet-ja / kanaria-v1.0 のいずれかです: {value}"
                     ));
                 }
                 cli.model = Some(value);
@@ -1082,6 +1093,24 @@ mod tests {
     }
 
     #[test]
+    fn accepts_kanaria_model_and_resolves_dir() {
+        let mut config = Config::default();
+        config.apply_cli(
+            &parse_args(["--model".to_string(), "kanaria-v1.0".to_string()]).expect("有効なモデル"),
+        );
+        assert_eq!(config.model, "kanaria-v1.0");
+        assert_eq!(
+            config.model_dir_for("kanaria-v1.0"),
+            config.kanaria_model_dir
+        );
+        assert!(
+            config
+                .model_dir_for("kanaria-v1.0")
+                .ends_with(model_dir_name("kanaria-v1.0"))
+        );
+    }
+
+    #[test]
     fn accepts_haas_model_and_resolves_dir() {
         let mut config = Config::default();
         config.apply_cli(
@@ -1316,6 +1345,7 @@ mod tests {
     fn live_preview_is_opt_in_and_limited_to_fast_models() {
         assert!(supports_live_preview("sensevoice"));
         assert!(supports_live_preview("reazonspeech"));
+        assert!(supports_live_preview("kanaria-v1.0"));
         assert!(!supports_live_preview("haas-ja-v1.0"));
         assert!(!supports_live_preview("parakeet-ja"));
 

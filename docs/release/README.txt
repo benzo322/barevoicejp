@@ -21,7 +21,8 @@ Push-to-Talk 音声入力アプリです。
                https://aka.ms/vs/17/release/vc_redist.x64.exe を実行)
   マイク    : 入力デバイスが 1 つ以上
   ディスク  : モデル用に 160 MB 〜 700 MB
-              (Haas-ja-v1.0 の int8 量子化版は約 480 MB)
+              (Haas-ja-v1.0 の int8 量子化版は約 480 MB、
+               Kanaria v1.0 は約 290 MB)
 
 WebView2 Runtime が入っていない場合は、Microsoft の配布ページから
 Evergreen Bootstrapper をインストールしてください。
@@ -62,7 +63,7 @@ BAREVoiceJP.exe を直接実行します。
   貼り付け   : 右 Alt を離すと、認識結果をクリップボード経由で Ctrl+V
   ライブプレビュー: 設定画面「入力」でON。話している間、画面下部の
                      ダークなカプセルに認識途中のテキストを表示します
-                     (SenseVoice / ReazonSpeech のみ)
+                     (SenseVoice / ReazonSpeech / Kanaria v1.0 のみ)
   設定       : タスクトレイのアイコンを右クリック →「設定」
   終了       : タスクトレイのアイコンを右クリック →「終了」
 

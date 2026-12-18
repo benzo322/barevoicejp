@@ -86,6 +86,10 @@ BAREVoiceJP 第三者ライセンス表記
       Haas-ja-v1.0 (int8 量子化版):
         https://huggingface.co/oboroge0/Haas-ja-v1.0-onnx-quantized
 
+      Kanaria v1.0:
+        https://huggingface.co/Parakeet-Inc/kanaria
+        ライセンス: Apache License 2.0
+
 
 3. ライセンス全文
 -----------------

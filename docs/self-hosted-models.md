@@ -1,6 +1,6 @@
 # 自前の配布元からモデルを配る
 
-既定では sherpa-onnx の GitHub Releases（Haas-ja だけ Hugging Face）から直接落とす。社内サーバーや共有フォルダに置きたい場合は `%APPDATA%\BAREVoiceJP\config.toml` の `model_base_url` を1つ変える。空に戻せば公式に戻る。
+既定では sherpa-onnx の GitHub Releases（Haas-ja と Kanaria は Hugging Face）から直接落とす。社内サーバーや共有フォルダに置きたい場合は `%APPDATA%\BAREVoiceJP\config.toml` の `model_base_url` を1つ変える。空に戻せば公式に戻る。
 
 ```toml
 # HTTPS の Web サーバー（末尾スラッシュは有無どちらでも可）
@@ -33,7 +33,7 @@ HTTPS → HTTP のリダイレクトも拒否する。
 
 ## サーバー側の置き方
 
-ベース URL / パスの直下に、アーカイブ本体（または ONNX 一式）と `checksums.sha256` を置く。
+ベース URL / パスに、アーカイブ本体（または ONNX 一式）と `checksums.sha256` を置く。Kanaria v1.0 は Haas-ja とファイル名が重なるため、`kanaria-v1.0/` サブフォルダへ分ける。
 
 ```
 <model_base_url>/
@@ -46,9 +46,17 @@ HTTPS → HTTP のリダイレクトも拒否する。
   decoder.onnx
   joiner.onnx
   tokens.txt
+  kanaria-v1.0/
+    checksums.sha256
+    encoder.q8.onnx
+    decoder.onnx
+    joiner.onnx
+    tokens.txt
 ```
 
 `encoder.quantized.onnx` から下は `haas-ja-v1.0` の量子化版用。`encoder.quantized.onnx` と `encoder.data` は必ず同じフォルダに置く。
+
+`kanaria-v1.0/` は Kanaria v1.0 用で、そのフォルダ内の `checksums.sha256` に 4 ファイルのハッシュを書く。Haas-ja と同じ `decoder.onnx` / `joiner.onnx` / `tokens.txt` という名前を使うため、直下に混在させられない。
 
 Haas-ja は `encoder.onnx`（fp32）だけが既にある場合も起動できるが、軽くしたいなら消して取り直す。
 
@@ -83,6 +91,13 @@ Get-ChildItem .\encoder.quantized.onnx, .\encoder.data, .\decoder.onnx, .\joiner
 sha256sum *.tar.bz2 encoder.quantized.onnx encoder.data decoder.onnx joiner.onnx tokens.txt > checksums.sha256
 ```
 
+Kanaria はサブフォルダで別のマニフェストを作る:
+
+```bash
+cd kanaria-v1.0
+sha256sum encoder.q8.onnx decoder.onnx joiner.onnx tokens.txt > checksums.sha256
+```
+
 ハッシュは**実際に配るバイト列**に対して計算する。再圧縮したら必ず作り直す。マニフェスト自体の改ざん対策は経路の信頼に依存するので、HTTPS か共有 ACL で守る。
 
 ## 取得の流れと失敗時
@@ -90,7 +105,7 @@ sha256sum *.tar.bz2 encoder.quantized.onnx encoder.data decoder.onnx joiner.onnx
 1. マニフェストを取って、対象ファイルの期待ハッシュを得る
 2. `.part` へダウンロード / コピー（進捗は UI に流れる）
 3. **ローカルの `.part` を SHA-256 で検証**
-4. 一致したら確定。アーカイブは `models/` へ展開、直接配置モデルは `models/Haas-ja-v1.0-onnx/` へ移す
+4. 一致したら確定。アーカイブは `models/` へ展開、直接配置モデルは `models/Haas-ja-v1.0-onnx/` または `models/Kanaria-v1.0-onnx/` へ移す
 5. 不一致なら `.part` を消して、カードに `SHA-256 が一致しません。ダウンロードが不完全です。再ダウンロードしてください。` を出す
 
 進捗は `ダウンロード中 → 検証中 → 展開中 → DL済み` の順。`Content-Length` を返さない配布元や、受信バイト数が想定と違う場合はサイズを検証できないのでその場で止める。公式の tar.bz2 もバイナリに埋め込んだ SHA-256 とバイト数で検証している。
