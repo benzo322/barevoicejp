@@ -51,7 +51,7 @@ cargo run --release -- --eval tests/text_cases.json --sweep
 
 カテゴリ別の正解率、外したケース、ファジーしきい値ごとの誤爆と表記揺れの救出数が出る。`--eval` ではマイクも ASR も初期化しない。
 
-`#[ignore]` の実 IME テストは `cargo test --locked -- --ignored` で明示実行する。通常の単体テストでは IME 呼び出しをモック（常に `None`）に差し替えている。
+`#[ignore]` の実 IME テストは `cargo test --locked -- --ignored` で明示実行する。通常の単体テストでは IME 呼び出しをモック（常に `None`）に差し替えている。実 UIA のテストは通常の `cargo test --locked` に含まれ、実 Win32 Edit ウィンドウの通常欄・パスワード欄で動作を確認する。
 
 ### 軽量ベンチマーク
 
@@ -135,6 +135,9 @@ src/
   audio.rs      録音 (cpal)、リングバッファ
   ime.rs        Windows IME (IFELanguage) による漢字の読み取得
   text.rs       テキスト整形と辞書 (words / replacements / hotwords)
+  auto_dict.rs  自動辞書の純粋ロジック (差分抽出 / 読みガード / 2 回昇格 / ブロックリスト)
+  auto_store.rs 自動辞書の永続化 (`auto_corrections.json` の原子的読み書き)
+  uia_watch.rs  貼り付け後の UI Automation 監視 (Win32 Edit・パスワード欄スキップ・裏スレッド)
   app.rs        録音 → 推論 → 貼り付けのパイプライン
   state.rs      状態管理 (長押しと2回押しの判定)
   stats.rs      累積実績 (stats.json のアトミック保存)

@@ -223,7 +223,7 @@ jobs:
           }
 
           # 実行時データや機密情報を含むファイルが混入していないことを確認する。
-          $forbidden = @('config.toml', 'history.json', 'stats.json', 'logs', 'models')
+          $forbidden = @('config.toml', 'history.json', 'stats.json', 'auto_corrections.json', 'logs', 'models')
           foreach ($name in $forbidden) {
             if (Test-Path -LiteralPath (Join-Path $stage $name)) {
               throw "配布フォルダに含めてはいけない項目があります: $name"
