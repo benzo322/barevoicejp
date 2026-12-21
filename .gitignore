@@ -41,6 +41,9 @@ config.toml
 # 実行時履歴 (認識テキストを含む)
 history.json
 
+# 自動辞書 (貼り付け後の修正から学習したペア)
+auto_corrections.json
+
 # 実行時ログ (認識結果などの機密情報を含み得る)
 /logs/
 *.log

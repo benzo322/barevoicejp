@@ -154,6 +154,11 @@ impl WordEntry {
     pub(crate) fn reading(&self) -> Option<&str> {
         self.reading.as_deref()
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts(target: String, reading: Option<String>) -> Self {
+        Self { target, reading }
+    }
 }
 
 /// 日本語 (かな・漢字・々) かどうか。英日境界の空白補正に使う。

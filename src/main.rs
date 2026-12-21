@@ -11,6 +11,7 @@
 mod app;
 mod atomic_file;
 mod audio;
+mod auto_dict;
 #[cfg(test)]
 mod bench;
 mod clipboard;
@@ -32,6 +33,7 @@ mod telemetry;
 mod text;
 mod tray;
 mod ui;
+mod uia_watch;
 mod update;
 mod vad;
 mod win;

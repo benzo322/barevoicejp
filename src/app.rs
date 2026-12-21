@@ -3,6 +3,7 @@
 //! フックコールバック (メインスレッド) は状態遷移と録音範囲の決定だけを行い、
 //! 推論と貼り付けは 1 本のワーカースレッドで直列化する。
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -11,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::audio::{AudioCapture, RingBuffer};
+use crate::auto_dict;
 use crate::clipboard::ClipboardRestore;
 use crate::config::{self, Config};
 use crate::engine::Engine;
@@ -25,6 +27,7 @@ use crate::state::{
 use crate::stats::{self, Stats};
 use crate::telemetry::{Telemetry, UtteranceEvent};
 use crate::text::{self, TextFormatter, WordEntry};
+use crate::uia_watch;
 use crate::vad::Vad;
 use crate::win;
 use crate::{debug, error, info, sound, warn};
@@ -112,6 +115,10 @@ pub(crate) struct Shared {
     state: Mutex<StateMachine>,
     formatter: Mutex<TextFormatter>,
     dicts: Mutex<Dicts>,
+    /// 自動辞書 (手動辞書とは別ファイル、手動辞書より低優先)。
+    auto_dict: Mutex<auto_dict::AutoDictionary>,
+    /// 貼り付け後の UIA 監視スレッドへの通知。
+    auto_dict_tx: Sender<uia_watch::WatchCommand>,
     mtimes: Mutex<FileMtimes>,
     ring: Arc<Mutex<RingBuffer>>,
     xruns: Arc<AtomicU64>,
@@ -168,12 +175,15 @@ impl Shared {
         persistence: Arc<PersistQueue>,
         clipboard: Arc<ClipboardRestore>,
         telemetry: Arc<Telemetry>,
+        auto_dict_tx: Sender<uia_watch::WatchCommand>,
     ) -> Arc<Self> {
         text::ensure_hotwords_file(Path::new(text::HOTWORDS_PATH));
         text::ensure_words_file(Path::new(text::WORDS_PATH));
         let external = text::load_external_replacements(Path::new(text::REPLACEMENTS_PATH));
         let words = text::load_words(Path::new(text::WORDS_PATH));
-        let formatter = build_formatter(&config, &external, &words);
+        let auto_dict =
+            auto_dict::AutoDictionary::load(Path::new(auto_dict::AUTO_CORRECTIONS_PATH));
+        let formatter = build_formatter(&config, &auto_dict.replacements(), &external, &words);
         let hotwords_count = text::count_hotwords(Path::new(text::HOTWORDS_PATH));
 
         if config.denoise {
@@ -203,6 +213,8 @@ impl Shared {
             state: Mutex::new(StateMachine::new()),
             formatter: Mutex::new(formatter),
             dicts: Mutex::new(Dicts { words, external }),
+            auto_dict: Mutex::new(auto_dict),
+            auto_dict_tx,
             mtimes: Mutex::new(FileMtimes::read()),
             ring,
             xruns,
@@ -231,7 +243,7 @@ impl Shared {
     }
 
     /// 終了処理中か。ワーカー・貼り付け経路の中断判定に使う。
-    fn is_shutting_down(&self) -> bool {
+    pub(crate) fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
     }
 
@@ -263,6 +275,82 @@ impl Shared {
             self.engine_ready.store(false, Ordering::SeqCst);
             let _ = self.tx.send(Job::Reconfigure);
         }
+    }
+
+    /// 設定画面へ渡す自動辞書の登録済みエントリ。
+    pub(crate) fn auto_corrections(&self) -> Vec<auto_dict::AutoPair> {
+        lock(&self.auto_dict).entries()
+    }
+
+    /// 手動辞書・単語辞書のキー。自動辞書の学習可否に使う。
+    fn manual_dictionary_keys(&self) -> HashSet<String> {
+        let config = lock(&self.config);
+        let dicts = lock(&self.dicts);
+        let mut replacements = config.replacements.clone();
+        replacements.extend(dicts.external.iter().cloned());
+        auto_dict::manual_keys(&replacements, &dicts.words)
+    }
+
+    /// 貼り付け後の修正ペアを 1 件学習する。2 回検知で自動登録へ昇格する。
+    pub(crate) fn observe_auto_correction(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> auto_dict::ObserveOutcome {
+        let manual = self.manual_dictionary_keys();
+        let outcome = {
+            let mut store = lock(&self.auto_dict);
+            let outcome = store.observe(from, to, &manual);
+            if outcome.changed()
+                && let Err(exc) = store.save(Path::new(auto_dict::AUTO_CORRECTIONS_PATH))
+            {
+                warn!("{exc}");
+            }
+            outcome
+        };
+        if outcome.changed() {
+            self.rebuild_formatter();
+            self.note_content_change();
+        }
+        outcome
+    }
+
+    /// 自動登録エントリを削除し、同じペアを再学習しないようブロックする。
+    pub(crate) fn remove_auto_correction(&self, from: &str, to: &str) -> Result<(), String> {
+        let (removed, save_result) = {
+            let mut store = lock(&self.auto_dict);
+            if !store.remove(from, to) {
+                (false, Ok(()))
+            } else {
+                (
+                    true,
+                    store.save(Path::new(auto_dict::AUTO_CORRECTIONS_PATH)),
+                )
+            }
+        };
+        if !removed {
+            return Err("自動辞書の項目が見つかりません".to_string());
+        }
+        // 保存に失敗してもメモリ上の整形器は削除後の状態へ揃える。
+        self.rebuild_formatter();
+        self.note_content_change();
+        save_result
+    }
+
+    /// 貼り付け成功を自動辞書の監視スレッドへ通知する (非ブロッキング)。
+    pub(crate) fn notify_pasted_for_auto_dict(&self, target: usize, text: &str) {
+        if !self.snapshot().auto_dictionary {
+            return;
+        }
+        let _ = self.auto_dict_tx.send(uia_watch::WatchCommand::Pasted {
+            target,
+            pasted: text.to_string(),
+        });
+    }
+
+    /// 自動辞書の監視スレッドを止める。
+    pub(crate) fn stop_auto_dict_watch(&self) {
+        let _ = self.auto_dict_tx.send(uia_watch::WatchCommand::Shutdown);
     }
 
     /// 辞書ファイルを即座に再読み込みする (設定画面の編集・トレイメニュー)。
@@ -776,7 +864,8 @@ impl Shared {
         let config = self.snapshot();
         let formatter = {
             let dicts = lock(&self.dicts);
-            build_formatter(&config, &dicts.external, &dicts.words)
+            let auto = lock(&self.auto_dict).replacements();
+            build_formatter(&config, &auto, &dicts.external, &dicts.words)
         };
         *lock(&self.formatter) = formatter;
     }
@@ -785,15 +874,17 @@ impl Shared {
 /// 組み込み置換と外部辞書を合成して整形器を構築する。
 fn build_formatter(
     config: &Config,
+    auto: &[(String, String)],
     external: &[(String, String)],
     words: &[WordEntry],
 ) -> TextFormatter {
-    let replacements: Vec<(String, String)> = config
+    let manual: Vec<(String, String)> = config
         .replacements
         .iter()
         .chain(external.iter())
         .cloned()
         .collect();
+    let replacements = auto_dict::merge_replacements(auto, &manual, words);
     TextFormatter::new(
         &replacements,
         words,
@@ -811,6 +902,7 @@ fn build_formatter(
 pub(crate) struct App {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
+    auto_dict_worker: Option<JoinHandle<()>>,
     persistence_worker: Option<JoinHandle<()>>,
     telemetry_worker: Option<JoinHandle<()>>,
     ring: Arc<Mutex<RingBuffer>>,
@@ -845,6 +937,7 @@ impl App {
             }
         };
         let (telemetry, telemetry_worker) = Telemetry::start_from_env();
+        let (auto_dict_tx, auto_dict_rx) = channel();
         let shared = Shared::new(
             config,
             Arc::clone(&ring),
@@ -856,7 +949,19 @@ impl App {
             persistence,
             clipboard,
             telemetry,
+            auto_dict_tx,
         );
+        let monitor_shared = Arc::clone(&shared);
+        let auto_dict_worker = match thread::Builder::new()
+            .name("BAREVOICEJP-auto-dict".to_string())
+            .spawn(move || uia_watch::run_monitor(monitor_shared, auto_dict_rx))
+        {
+            Ok(handle) => Some(handle),
+            Err(exc) => {
+                warn!("自動辞書の監視スレッドを開始できません: {exc}");
+                None
+            }
+        };
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("voice-input-worker".to_string())
@@ -865,6 +970,7 @@ impl App {
         Ok(Self {
             shared,
             worker: Some(worker),
+            auto_dict_worker,
             persistence_worker: Some(persistence_worker),
             telemetry_worker,
             ring,
@@ -954,7 +1060,11 @@ impl App {
         // 実行せずワーカーを終了させる。
         self.shared.shutting_down.store(true, Ordering::SeqCst);
         let _ = self.shared.tx.send(Job::Shutdown);
+        self.shared.stop_auto_dict_watch();
         if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(worker) = self.auto_dict_worker.take() {
             let _ = worker.join();
         }
         self.shared.telemetry.shutdown();
@@ -1671,6 +1781,7 @@ fn process(engine: &Engine, shared: &Shared, item: &Utterance, preview: Option<P
     if paste_report.pasted {
         // 貼り付けが成立した発話だけを実績に数える。
         shared.record_paste(chars);
+        shared.notify_pasted_for_auto_dict(item.target, &formatted);
     }
     shared
         .telemetry
@@ -1858,6 +1969,7 @@ mod tests {
             persistence,
             clipboard,
             Telemetry::disabled(),
+            channel().0,
         );
         let now = Instant::now();
         assert!(lock(&shared.state).begin_recording(now, Duration::ZERO, 0));
@@ -1890,6 +2002,36 @@ mod tests {
         shared.persistence.shutdown();
         let _ = persistence_worker.join();
         shared.clipboard.shutdown();
+    }
+
+    #[test]
+    fn shutdown_joins_auto_dict_monitor() {
+        let ring = Arc::new(Mutex::new(RingBuffer::new(16_000)));
+        let config = Config {
+            auto_dictionary: true,
+            ..Config::default()
+        };
+        let mut app = App::new(
+            config,
+            None,
+            Some("テスト用に未初期化".to_string()),
+            ring,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            None,
+            None,
+            false,
+        )
+        .expect("App を作成できない");
+        assert!(app.auto_dict_worker.is_some());
+        app.shutdown();
+        assert!(app.worker.is_none());
+        assert!(
+            app.auto_dict_worker.is_none(),
+            "自動辞書の監視スレッドが残っている"
+        );
+        assert!(app.persistence_worker.is_none());
+        assert!(app.telemetry_worker.is_none());
     }
 
     #[test]
@@ -1941,6 +2083,7 @@ mod tests {
             persistence,
             clipboard,
             Telemetry::disabled(),
+            channel().0,
         );
         let vad = Vad::create_with_model(&config, &root.join("assets/silero_vad.onnx"))
             .expect("VAD を初期化");

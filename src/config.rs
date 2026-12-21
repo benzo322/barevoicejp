@@ -444,6 +444,8 @@ pub(crate) struct Config {
     pub(crate) floating_bar: bool,
     /// 発話中のライブプレビュー (VAD + 逐次再推論)。既定 OFF。
     pub(crate) live_preview: bool,
+    /// 貼り付け後の修正を検知して自動置換辞書へ登録する。既定 ON。
+    pub(crate) auto_dictionary: bool,
     /// ライブプレビューの認識テキストをデバッグログへ出す。既定 OFF。
     ///
     /// 認識本文をログへ残さない既定の方針を守るため、明示的に有効化した
@@ -509,6 +511,7 @@ impl Default for Config {
             sound_theme: SoundTheme::Soft,
             floating_bar: true,
             live_preview: false,
+            auto_dictionary: true,
             preview_log_text: false,
 
             highpass: true,
@@ -597,6 +600,8 @@ pub(crate) struct Settings {
     /// 発話中のライブプレビュー (既定 false)。
     #[serde(default)]
     pub(crate) live_preview: bool,
+    /// 貼り付け後の修正から自動辞書へ学習する (既定 true)。
+    pub(crate) auto_dictionary: bool,
     /// プレビュー本文をデバッグログへ出す (既定 false)。
     #[serde(default)]
     pub(crate) preview_log_text: bool,
@@ -694,6 +699,7 @@ impl Settings {
         config.sound_theme = SoundTheme::parse(&self.sound_theme);
         config.floating_bar = self.floating_bar;
         config.live_preview = self.live_preview;
+        config.auto_dictionary = self.auto_dictionary;
         config.preview_log_text = self.preview_log_text;
         config.model_base_url = self.model_base_url.trim().to_string();
         config.input_gain = self.input_gain.clamp(MIN_INPUT_GAIN, MAX_INPUT_GAIN);
@@ -724,6 +730,7 @@ impl Settings {
             sound_theme: config.sound_theme.as_str().to_string(),
             floating_bar: config.floating_bar,
             live_preview: config.live_preview,
+            auto_dictionary: config.auto_dictionary,
             preview_log_text: config.preview_log_text,
             model_base_url: config.model_base_url.clone(),
             input_gain: config.input_gain,
@@ -1339,6 +1346,25 @@ mod tests {
         };
         settings.apply_to(&mut config);
         assert_eq!(config.model, FALLBACK_MODEL);
+    }
+
+    #[test]
+    fn auto_dictionary_is_on_by_default_and_roundtrips() {
+        let config = Config::default();
+        assert!(config.auto_dictionary);
+        let settings = Settings::default();
+        assert!(settings.auto_dictionary);
+
+        // 旧 config.toml にキーが無くても既定 ON で読み込む。
+        let parsed: Settings = toml::from_str("model = \"sensevoice\"\n").expect("TOML");
+        assert!(parsed.auto_dictionary);
+        let disabled: Settings = toml::from_str("auto_dictionary = false\n").expect("TOML");
+        assert!(!disabled.auto_dictionary);
+
+        let mut config = Config::default();
+        disabled.apply_to(&mut config);
+        assert!(!config.auto_dictionary);
+        assert!(!Settings::from_config(&config).auto_dictionary);
     }
 
     #[test]

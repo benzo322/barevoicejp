@@ -23,6 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use wry::{WebView, WebViewBuilder};
 
 use crate::app::{App, Shared};
+use crate::auto_dict;
 use crate::config::{self, MODEL_IDS, Settings, SoundTheme};
 use crate::history::HistoryEntry;
 use crate::models;
@@ -111,6 +112,7 @@ pub(crate) struct HeavySnapshot {
     models: Vec<ModelDiskState>,
     history: Vec<HistoryEntry>,
     words: Vec<(String, Option<String>)>,
+    auto_entries: Vec<auto_dict::AutoPair>,
     devices: Vec<DeviceCacheEntry>,
     default_device: Option<String>,
     hotwords_file: bool,
@@ -162,6 +164,7 @@ fn compute_heavy(shared: &Arc<Shared>) -> HeavySnapshot {
         models: model_states,
         history: shared.history(),
         words: shared.word_entries(),
+        auto_entries: shared.auto_corrections(),
         devices: device_list
             .devices
             .into_iter()
@@ -663,6 +666,7 @@ fn handle_ipc(
             | "clear_history"
             | "add_word"
             | "delete_word"
+            | "delete_auto_correction"
             | "reload_dictionaries"
     );
     match command {
@@ -767,6 +771,19 @@ fn handle_ipc(
                     app.reload_dictionaries();
                     set_notice(notice, notice_id, "success", "辞書から削除しました");
                 }
+                Err(exc) => set_notice(notice, notice_id, "error", &exc),
+            }
+        }
+        "delete_auto_correction" => {
+            let from = value.get("from").and_then(Value::as_str).unwrap_or("");
+            let to = value.get("to").and_then(Value::as_str).unwrap_or("");
+            match app.shared().remove_auto_correction(from, to) {
+                Ok(()) => set_notice(
+                    notice,
+                    notice_id,
+                    "success",
+                    "自動辞書から削除しました (同じ修正は再学習しません)",
+                ),
                 Err(exc) => set_notice(notice, notice_id, "error", &exc),
             }
         }
@@ -1011,6 +1028,7 @@ fn snapshot(
         .collect::<Vec<_>>();
 
     let words = words_for_ui(&heavy.words);
+    let auto_entries = auto_entries_for_ui(&heavy.auto_entries);
 
     let model_source = if config.model_base_url.trim().is_empty() {
         models::official_source_label().to_string()
@@ -1021,6 +1039,11 @@ fn snapshot(
         let root = config::data_root();
         json!({
             "words": root.join(text::WORDS_PATH).display().to_string(),
+            "replacements": root.join(text::REPLACEMENTS_PATH).display().to_string(),
+            "auto": root
+                .join(auto_dict::AUTO_CORRECTIONS_PATH)
+                .display()
+                .to_string(),
             "config": root.join(config::CONFIG_PATH).display().to_string(),
             "models": config::models_root().display().to_string(),
             "logs": config::logs_dir().display().to_string(),
@@ -1043,6 +1066,7 @@ fn snapshot(
         "defaultDevice": default_device,
         "devices": devices,
         "words": words,
+        "autoEntries": auto_entries,
         "readingPreview": reading_preview.map(|preview| json!({
             "target": preview.target,
             "reading": preview.reading,
@@ -1098,6 +1122,14 @@ fn words_for_ui(words: &[(String, Option<String>)]) -> Vec<Value> {
         .collect()
 }
 
+/// 設定画面へ渡す自動辞書 (誤変換 → 修正後)。
+fn auto_entries_for_ui(entries: &[auto_dict::AutoPair]) -> Vec<Value> {
+    entries
+        .iter()
+        .map(|entry| json!({ "from": entry.from, "to": entry.to }))
+        .collect()
+}
+
 /// セルフアップデートの UI DTO。アセット URL はレンダラーへ渡さない。
 fn update_for_ui(state: &update::UpdateState) -> Value {
     json!({
@@ -1143,6 +1175,7 @@ fn settings_for_ui(settings: &Settings) -> Value {
         "sound_theme": &settings.sound_theme,
         "floating_bar": settings.floating_bar,
         "live_preview": settings.live_preview,
+        "auto_dictionary": settings.auto_dictionary,
         "preview_log_text": settings.preview_log_text,
         "input_gain": settings.input_gain,
     })
@@ -1229,6 +1262,20 @@ mod tests {
     }
 
     #[test]
+    fn auto_entries_dto_exposes_from_and_to() {
+        let entries = vec![
+            auto_dict::sanitize_pair("構成", "校正").expect("ペア"),
+            auto_dict::sanitize_pair("雨", "飴").expect("ペア"),
+        ];
+        let dto = auto_entries_for_ui(&entries);
+        assert_eq!(dto.len(), 2);
+        assert_eq!(dto[0]["from"], "構成");
+        assert_eq!(dto[0]["to"], "校正");
+        assert_eq!(dto[1]["from"], "雨");
+        assert_eq!(dto[1]["to"], "飴");
+    }
+
+    #[test]
     fn stats_dto_exposes_only_numeric_metrics() {
         let stats = Stats {
             total_chars: 12_340,
@@ -1264,6 +1311,7 @@ mod tests {
             sound_theme: "chime".to_string(),
             floating_bar: false,
             live_preview: true,
+            auto_dictionary: false,
             preview_log_text: false,
             model_base_url: "https://models.example/?sig=secret".to_string(),
             input_gain: 1.75,
