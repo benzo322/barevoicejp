@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::audio::{AudioCapture, RingBuffer};
 use crate::auto_dict;
+use crate::auto_store;
 use crate::clipboard::ClipboardRestore;
 use crate::config::{self, Config};
 use crate::engine::Engine;
@@ -181,8 +182,7 @@ impl Shared {
         text::ensure_words_file(Path::new(text::WORDS_PATH));
         let external = text::load_external_replacements(Path::new(text::REPLACEMENTS_PATH));
         let words = text::load_words(Path::new(text::WORDS_PATH));
-        let auto_dict =
-            auto_dict::AutoDictionary::load(Path::new(auto_dict::AUTO_CORRECTIONS_PATH));
+        let auto_dict = auto_store::load(Path::new(auto_store::AUTO_CORRECTIONS_PATH));
         let formatter = build_formatter(&config, &auto_dict.replacements(), &external, &words);
         let hotwords_count = text::count_hotwords(Path::new(text::HOTWORDS_PATH));
 
@@ -302,7 +302,8 @@ impl Shared {
             let mut store = lock(&self.auto_dict);
             let outcome = store.observe(from, to, &manual);
             if outcome.changed()
-                && let Err(exc) = store.save(Path::new(auto_dict::AUTO_CORRECTIONS_PATH))
+                && let Err(exc) =
+                    auto_store::save(Path::new(auto_store::AUTO_CORRECTIONS_PATH), &store)
             {
                 warn!("{exc}");
             }
@@ -324,7 +325,7 @@ impl Shared {
             } else {
                 (
                     true,
-                    store.save(Path::new(auto_dict::AUTO_CORRECTIONS_PATH)),
+                    auto_store::save(Path::new(auto_store::AUTO_CORRECTIONS_PATH), &store),
                 )
             }
         };

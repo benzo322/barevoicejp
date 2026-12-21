@@ -10,16 +10,11 @@
 //! ブロックして再学習しない。
 
 use std::collections::HashSet;
-use std::fs;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::text::WordEntry;
-
-/// 自動辞書の保存先 (カレントディレクトリ = データルート基準)。
-pub(crate) const AUTO_CORRECTIONS_PATH: &str = "auto_corrections.json";
 
 /// 自動登録までに必要な検知回数。
 pub(crate) const PROMOTE_COUNT: u32 = 2;
@@ -61,15 +56,6 @@ pub(crate) struct PendingEntry {
 
 fn initial_count() -> u32 {
     1
-}
-
-/// `auto_corrections.json` の内容。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct AutoCorrectionsFile {
-    pub(crate) entries: Vec<AutoPair>,
-    pub(crate) pending: Vec<PendingEntry>,
-    pub(crate) blocked: Vec<AutoPair>,
 }
 
 /// 検知結果。保存が必要かどうかは [`ObserveOutcome::changed`] で判定する。
@@ -119,55 +105,42 @@ pub(crate) fn sanitize_pair(from: &str, to: &str) -> Option<AutoPair> {
     })
 }
 
-/// 入力欄の全文を保持しない自動辞書ストア。
+/// 入力欄の全文を保持しない自動辞書の状態。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AutoDictionary {
-    file: AutoCorrectionsFile,
+    entries: Vec<AutoPair>,
+    pending: Vec<PendingEntry>,
+    blocked: Vec<AutoPair>,
 }
 
 impl AutoDictionary {
-    /// ファイルから読み込む。存在しない・壊れている場合は空として扱う。
-    pub(crate) fn load(path: &Path) -> Self {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(exc) if exc.kind() == std::io::ErrorKind::NotFound => {
-                return Self::default();
-            }
-            Err(exc) => {
-                crate::warn!("自動辞書を読み込めません ({}): {exc}", path.display());
-                return Self::default();
-            }
-        };
-        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-        match serde_json::from_slice::<AutoCorrectionsFile>(bytes) {
-            Ok(file) => Self {
-                file: sanitize_file(file),
-            },
-            Err(exc) => {
-                crate::warn!("自動辞書を解釈できません ({}): {exc}", path.display());
-                Self::default()
-            }
-        }
-    }
-
-    /// 原子的に保存する。未変更の場合は呼び出し側が呼ばない。
-    pub(crate) fn save(&self, path: &Path) -> Result<(), String> {
-        let mut bytes = serde_json::to_vec_pretty(&self.file)
-            .map_err(|exc| format!("自動辞書を JSON に変換できません: {exc}"))?;
-        bytes.push(b'\n');
-        crate::atomic_file::write(path, &bytes)
-            .map_err(|exc| format!("自動辞書を保存できません ({}): {exc}", path.display()))
+    /// 保存ファイルから復元した部品を検証・正規化して構築する。
+    pub(crate) fn from_parts(
+        entries: Vec<AutoPair>,
+        pending: Vec<PendingEntry>,
+        blocked: Vec<AutoPair>,
+    ) -> Self {
+        sanitize_parts(entries, pending, blocked)
     }
 
     /// 自動登録済みのエントリ (UI 表示用、登録順)。
     pub(crate) fn entries(&self) -> Vec<AutoPair> {
-        self.file.entries.clone()
+        self.entries.clone()
+    }
+
+    /// 永続化用の保留ペア。
+    pub(crate) fn pending_snapshot(&self) -> Vec<PendingEntry> {
+        self.pending.clone()
+    }
+
+    /// 永続化用のブロック済みペア。
+    pub(crate) fn blocked_snapshot(&self) -> Vec<AutoPair> {
+        self.blocked.clone()
     }
 
     /// 整形器へ渡す置換ペア。
     pub(crate) fn replacements(&self) -> Vec<(String, String)> {
-        self.file
-            .entries
+        self.entries
             .iter()
             .map(|pair| (pair.from.clone(), pair.to.clone()))
             .collect()
@@ -184,22 +157,17 @@ impl AutoDictionary {
         let Some(pair) = sanitize_pair(from, to) else {
             return ObserveOutcome::Invalid;
         };
-        if self.file.blocked.contains(&pair) {
+        if self.blocked.contains(&pair) {
             return ObserveOutcome::Blocked;
         }
         if manual_keys.contains(&pair.from) {
             return ObserveOutcome::IgnoredManual;
         }
-        if self.file.entries.contains(&pair) {
+        if self.entries.contains(&pair) {
             return ObserveOutcome::Already;
         }
-        if self
-            .file
-            .entries
-            .iter()
-            .any(|entry| entry.from == pair.from)
+        if self.entries.iter().any(|entry| entry.from == pair.from)
             || self
-                .file
                 .pending
                 .iter()
                 .any(|entry| entry.from == pair.from && entry.to != pair.to)
@@ -207,29 +175,28 @@ impl AutoDictionary {
             return ObserveOutcome::Conflict;
         }
         if let Some(index) = self
-            .file
             .pending
             .iter()
             .position(|entry| entry.from == pair.from && entry.to == pair.to)
         {
-            if self.file.pending[index].count.saturating_add(1) >= PROMOTE_COUNT {
-                if self.file.entries.len() >= MAX_ENTRIES {
+            if self.pending[index].count.saturating_add(1) >= PROMOTE_COUNT {
+                if self.entries.len() >= MAX_ENTRIES {
                     return ObserveOutcome::Invalid;
                 }
-                self.file.pending.remove(index);
-                self.file.entries.push(pair);
+                self.pending.remove(index);
+                self.entries.push(pair);
                 return ObserveOutcome::Promoted;
             }
-            self.file.pending[index].count = self.file.pending[index]
+            self.pending[index].count = self.pending[index]
                 .count
                 .saturating_add(1)
                 .min(PROMOTE_COUNT - 1);
             return ObserveOutcome::Recorded;
         }
-        if self.file.pending.len() >= MAX_PENDING || self.file.entries.len() >= MAX_ENTRIES {
+        if self.pending.len() >= MAX_PENDING || self.entries.len() >= MAX_ENTRIES {
             return ObserveOutcome::Invalid;
         }
-        self.file.pending.push(PendingEntry {
+        self.pending.push(PendingEntry {
             from: pair.from,
             to: pair.to,
             count: 1,
@@ -244,28 +211,29 @@ impl AutoDictionary {
         let Some(pair) = sanitize_pair(from, to) else {
             return false;
         };
-        let entries_before = self.file.entries.len();
-        self.file.entries.retain(|entry| entry != &pair);
-        let pending_before = self.file.pending.len();
-        self.file
-            .pending
+        let entries_before = self.entries.len();
+        self.entries.retain(|entry| entry != &pair);
+        let pending_before = self.pending.len();
+        self.pending
             .retain(|entry| !(entry.from == pair.from && entry.to == pair.to));
-        let removed =
-            self.file.entries.len() != entries_before || self.file.pending.len() != pending_before;
-        if removed && !self.file.blocked.contains(&pair) {
-            if self.file.blocked.len() >= MAX_BLOCKED {
-                self.file.blocked.remove(0);
+        let removed = self.entries.len() != entries_before || self.pending.len() != pending_before;
+        if removed && !self.blocked.contains(&pair) {
+            if self.blocked.len() >= MAX_BLOCKED {
+                self.blocked.remove(0);
             }
-            self.file.blocked.push(pair);
+            self.blocked.push(pair);
         }
         removed
     }
 }
 
-fn sanitize_file(file: AutoCorrectionsFile) -> AutoCorrectionsFile {
+fn sanitize_parts(
+    entries: Vec<AutoPair>,
+    pending_entries: Vec<PendingEntry>,
+    blocked: Vec<AutoPair>,
+) -> AutoDictionary {
     let mut seen_blocked = HashSet::new();
-    let blocked: Vec<AutoPair> = file
-        .blocked
+    let blocked: Vec<AutoPair> = blocked
         .into_iter()
         .filter_map(|pair| sanitize_pair(&pair.from, &pair.to))
         .filter(|pair| seen_blocked.insert((pair.from.clone(), pair.to.clone())))
@@ -274,8 +242,8 @@ fn sanitize_file(file: AutoCorrectionsFile) -> AutoCorrectionsFile {
 
     let mut seen_entries = HashSet::new();
     let mut seen_from = HashSet::new();
-    let mut entries: Vec<AutoPair> = Vec::new();
-    for pair in file.entries {
+    let mut cleaned_entries: Vec<AutoPair> = Vec::new();
+    for pair in entries {
         let Some(pair) = sanitize_pair(&pair.from, &pair.to) else {
             continue;
         };
@@ -285,31 +253,36 @@ fn sanitize_file(file: AutoCorrectionsFile) -> AutoCorrectionsFile {
         {
             continue;
         }
-        if entries.len() >= MAX_ENTRIES {
+        if cleaned_entries.len() >= MAX_ENTRIES {
             break;
         }
-        entries.push(pair);
+        cleaned_entries.push(pair);
     }
 
     let mut pending: Vec<PendingEntry> = Vec::new();
     let mut seen_pending = HashSet::new();
-    for entry in file.pending {
+    for entry in pending_entries {
         let Some(pair) = sanitize_pair(&entry.from, &entry.to) else {
             continue;
         };
         if seen_blocked.contains(&(pair.from.clone(), pair.to.clone()))
             || !seen_pending.insert((pair.from.clone(), pair.to.clone()))
-            || entries.iter().any(|active| active.from == pair.from)
+            || cleaned_entries
+                .iter()
+                .any(|active| active.from == pair.from)
             || pending.iter().any(|active| active.from == pair.from)
         {
             continue;
         }
         if entry.count >= PROMOTE_COUNT {
-            if entries.len() < MAX_ENTRIES && !entries.iter().any(|active| active.from == pair.from)
+            if cleaned_entries.len() < MAX_ENTRIES
+                && !cleaned_entries
+                    .iter()
+                    .any(|active| active.from == pair.from)
             {
                 seen_entries.insert((pair.from.clone(), pair.to.clone()));
                 seen_from.insert(pair.from.clone());
-                entries.push(pair);
+                cleaned_entries.push(pair);
             }
             continue;
         }
@@ -323,8 +296,8 @@ fn sanitize_file(file: AutoCorrectionsFile) -> AutoCorrectionsFile {
         });
     }
 
-    AutoCorrectionsFile {
-        entries,
+    AutoDictionary {
+        entries: cleaned_entries,
         pending,
         blocked,
     }
@@ -587,6 +560,7 @@ impl CorrectionSession {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_path(name: &str) -> std::path::PathBuf {
@@ -683,7 +657,7 @@ mod tests {
     #[test]
     fn promotes_on_second_observation_and_persists() {
         let path = temp_path("promote");
-        let mut dictionary = AutoDictionary::load(&path);
+        let mut dictionary = crate::auto_store::load(&path);
         let manual = HashSet::new();
         assert_eq!(
             dictionary.observe("構成", "校正", &manual),
@@ -691,14 +665,14 @@ mod tests {
         );
         assert!(dictionary.entries().is_empty());
         // 再読み込みしても保留回数が残る。
-        dictionary.save(&path).expect("保存");
-        let mut dictionary = AutoDictionary::load(&path);
+        crate::auto_store::save(&path, &dictionary).expect("保存");
+        let mut dictionary = crate::auto_store::load(&path);
         assert_eq!(
             dictionary.observe("構成", "校正", &manual),
             ObserveOutcome::Promoted
         );
-        dictionary.save(&path).expect("保存");
-        let loaded = AutoDictionary::load(&path);
+        crate::auto_store::save(&path, &dictionary).expect("保存");
+        let loaded = crate::auto_store::load(&path);
         assert_eq!(loaded.entries().len(), 1);
         assert_eq!(loaded.entries()[0].from, "構成");
         assert_eq!(loaded.entries()[0].to, "校正");
@@ -791,7 +765,7 @@ mod tests {
         for _ in 0..PROMOTE_COUNT {
             dictionary.observe(&pair.from, &pair.to, &manual);
         }
-        dictionary.save(&path).expect("保存");
+        crate::auto_store::save(&path, &dictionary).expect("保存");
         let saved = fs::read_to_string(&path).expect("読み込み");
         assert!(saved.contains("雨"));
         assert!(saved.contains("飴"));
@@ -888,6 +862,19 @@ mod tests {
             ),
             SessionStep::Finished(Some(_))
         ));
+    }
+
+    #[test]
+    #[ignore = "日本語 IME (IFELanguage) が必要"]
+    fn real_ime_guard_accepts_homophone_and_rejects_paraphrase() {
+        crate::ime::enable_real_ime_for_test();
+        let lookup = crate::ime::reading;
+        let homophone = AutoPair::new("構成", "校正").expect("ペア");
+        assert!(is_misconversion(&homophone, lookup));
+        let kana_to_kanji = AutoPair::new("きょう", "今日").expect("ペア");
+        assert!(is_misconversion(&kana_to_kanji, lookup));
+        let paraphrase = AutoPair::new("今日", "本日").expect("ペア");
+        assert!(!is_misconversion(&paraphrase, lookup));
     }
 
     #[test]

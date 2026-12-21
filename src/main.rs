@@ -12,6 +12,7 @@ mod app;
 mod atomic_file;
 mod audio;
 mod auto_dict;
+mod auto_store;
 #[cfg(test)]
 mod bench;
 mod clipboard;

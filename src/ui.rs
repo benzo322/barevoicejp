@@ -24,6 +24,7 @@ use wry::{WebView, WebViewBuilder};
 
 use crate::app::{App, Shared};
 use crate::auto_dict;
+use crate::auto_store;
 use crate::config::{self, MODEL_IDS, Settings, SoundTheme};
 use crate::history::HistoryEntry;
 use crate::models;
@@ -1041,7 +1042,7 @@ fn snapshot(
             "words": root.join(text::WORDS_PATH).display().to_string(),
             "replacements": root.join(text::REPLACEMENTS_PATH).display().to_string(),
             "auto": root
-                .join(auto_dict::AUTO_CORRECTIONS_PATH)
+                .join(auto_store::AUTO_CORRECTIONS_PATH)
                 .display()
                 .to_string(),
             "config": root.join(config::CONFIG_PATH).display().to_string(),
