@@ -9,6 +9,7 @@ let lastNotice = 0;
 let hotkeyCapture = false;
 let lastModels = "";
 let lastWords = "";
+let lastAutoEntries = "";
 let lastHistory = "";
 // 読みの自動補完。手動編集後は上書きしない。
 let readingTouched = false;
@@ -328,6 +329,25 @@ function renderWords() {
     </div>`).join("");
 }
 
+// 自動登録された置換辞書を描画する。
+function renderAutoWords() {
+  if (!state) return;
+  const entries = state.autoEntries || [];
+  const signature = JSON.stringify(entries);
+  if (signature === lastAutoEntries) return;
+  lastAutoEntries = signature;
+  if (!entries.length) {
+    $("#autoList").innerHTML = `<div class="empty">まだ自動登録された項目はありません。<br>貼り付け直後に誤変換を書き直すと、同じ修正を 2 回検知した時点で登録されます。</div>`;
+    return;
+  }
+  $("#autoList").innerHTML = entries.map(entry => `
+    <div class="word-row">
+      <span class="word-target">${esc(entry.from)}</span>
+      <span class="word-reading">→ ${esc(entry.to)}</span>
+      <button class="word-del" data-auto-from="${esc(entry.from)}" data-auto-to="${esc(entry.to)}" aria-label="削除">${icon("close")}</button>
+    </div>`).join("");
+}
+
 // 認識履歴を新しい順に描画する。
 function renderHistory() {
   if (!state) return;
@@ -364,6 +384,7 @@ function renderControls() {
   $("#autostartToggle").classList.toggle("on", !!settings.autostart);
   $("#floatingToggle").classList.toggle("on", !!settings.floating_bar);
   $("#livePreviewToggle").classList.toggle("on", !!settings.live_preview);
+  $("#autoDictToggle").classList.toggle("on", !!settings.auto_dictionary);
   $("#soundStartToggle").classList.toggle("on", !!settings.sound_start);
   $("#soundFinishToggle").classList.toggle("on", !!settings.sound_finish);
   if (document.activeElement !== $("#volume")) {
@@ -374,7 +395,7 @@ function renderControls() {
   renderAudioTuning();
 
   const paths = state.paths || {};
-  $("#dictPaths").innerHTML = `<b>words.txt</b> ${esc(paths.words || "")}<br><b>config.toml</b> ${esc(paths.config || "")}`;
+  $("#dictPaths").innerHTML = `<b>words.txt</b> ${esc(paths.words || "")}<br><b>replacements.json</b> ${esc(paths.replacements || "")}<br><b>auto_corrections.json</b> ${esc(paths.auto || "")}<br><b>config.toml</b> ${esc(paths.config || "")}`;
   $("#aboutPaths").innerHTML = `<b>設定</b> ${esc(paths.config || "")}<br><b>モデル</b> ${esc(paths.models || "")}<br><b>単語辞書</b> ${esc(paths.words || "")}`;
   const sourceLine = paths.modelSource
     ? `<b>配布元</b> <span title="${esc(paths.modelSource)}">${esc(paths.modelSource)}</span>`
@@ -468,6 +489,7 @@ function render() {
   renderHistory();
   renderDevices();
   renderWords();
+  renderAutoWords();
   renderReadingPreview();
   renderUpdate();
   if (state.notice && state.notice.id !== lastNotice) {
@@ -662,6 +684,11 @@ $("#livePreviewToggle").addEventListener("click", () => {
   save({ live_preview: !state.settings.live_preview });
 });
 
+$("#autoDictToggle").addEventListener("click", () => {
+  if (!state) return;
+  save({ auto_dictionary: !state.settings.auto_dictionary });
+});
+
 $("#deviceSelect").addEventListener("change", event => {
   const value = event.target.value;
   save({ device: value === "" ? null : value });
@@ -696,6 +723,16 @@ $("#wordList").addEventListener("click", event => {
     cmd: "delete_word",
     target: button.dataset.target,
     reading: button.dataset.reading || null
+  });
+});
+
+$("#autoList").addEventListener("click", event => {
+  const button = event.target.closest("button[data-auto-from]");
+  if (!button) return;
+  ipc({
+    cmd: "delete_auto_correction",
+    from: button.dataset.autoFrom,
+    to: button.dataset.autoTo
   });
 });
 

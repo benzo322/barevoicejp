@@ -256,6 +256,7 @@
   /* ── 辞書・履歴 ─────────────────────────── */
   .word-form{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;margin-top:12px}
   .word-list{max-height:calc(100vh - 400px);min-height:120px;overflow-y:auto;margin-top:8px}
+  .word-list.auto{max-height:220px;min-height:80px}
   .word-row{display:flex;align-items:center;gap:12px;padding:9px 2px;
     border-top:1px solid var(--line)}
   .word-row:first-child{border-top:0}
@@ -579,6 +580,17 @@
             </a>
           </div>
           <div class="paths" id="dictPaths" style="margin-top:12px"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>自動辞書</h2>
+              <p class="sub">貼り付け直後に書き直した誤変換を 2 回検知すると自動で登録します。IME の読みが一致する修正だけを拾い、手動辞書を優先します。</p>
+            </div>
+            <button class="switch" id="autoDictToggle" role="switch" aria-label="自動辞書"></button>
+          </div>
+          <p class="sub" style="margin-top:10px">パスワード欄は読みません。入力欄の本文は差分計算後に破棄し、ログやファイルへ残しません（登録する誤変換ペアだけを <code>auto_corrections.json</code> に保存します）。削除したペアは再学習しません。</p>
+          <div class="word-list auto" id="autoList"></div>
         </div>
       </section>
 
