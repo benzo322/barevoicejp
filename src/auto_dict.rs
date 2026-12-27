@@ -133,6 +133,17 @@ impl AutoDictionary {
         self.pending.clone()
     }
 
+    /// 設定画面へ表示する保留ペア (登録順)。
+    pub(crate) fn pending_pairs(&self) -> Vec<AutoPair> {
+        self.pending
+            .iter()
+            .map(|entry| AutoPair {
+                from: entry.from.clone(),
+                to: entry.to.clone(),
+            })
+            .collect()
+    }
+
     /// 永続化用のブロック済みペア。
     pub(crate) fn blocked_snapshot(&self) -> Vec<AutoPair> {
         self.blocked.clone()
@@ -681,6 +692,22 @@ mod tests {
             vec![("構成".to_string(), "校正".to_string())]
         );
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn pending_pairs_shows_only_unpromoted_entries() {
+        let mut dictionary = AutoDictionary::default();
+        let manual = HashSet::new();
+        dictionary.observe("構成", "校正", &manual);
+        assert_eq!(
+            dictionary.pending_pairs(),
+            vec![AutoPair {
+                from: "構成".to_string(),
+                to: "校正".to_string(),
+            }]
+        );
+        dictionary.observe("構成", "校正", &manual);
+        assert!(dictionary.pending_pairs().is_empty());
     }
 
     #[test]

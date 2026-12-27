@@ -114,6 +114,7 @@ pub(crate) struct HeavySnapshot {
     history: Vec<HistoryEntry>,
     words: Vec<(String, Option<String>)>,
     auto_entries: Vec<auto_dict::AutoPair>,
+    auto_pending: Vec<auto_dict::AutoPair>,
     devices: Vec<DeviceCacheEntry>,
     default_device: Option<String>,
     hotwords_file: bool,
@@ -166,6 +167,7 @@ fn compute_heavy(shared: &Arc<Shared>) -> HeavySnapshot {
         history: shared.history(),
         words: shared.word_entries(),
         auto_entries: shared.auto_corrections(),
+        auto_pending: shared.auto_pending(),
         devices: device_list
             .devices
             .into_iter()
@@ -1030,6 +1032,7 @@ fn snapshot(
 
     let words = words_for_ui(&heavy.words);
     let auto_entries = auto_entries_for_ui(&heavy.auto_entries);
+    let auto_pending = auto_entries_for_ui(&heavy.auto_pending);
 
     let model_source = if config.model_base_url.trim().is_empty() {
         models::official_source_label().to_string()
@@ -1068,6 +1071,7 @@ fn snapshot(
         "devices": devices,
         "words": words,
         "autoEntries": auto_entries,
+        "autoPending": auto_pending,
         "readingPreview": reading_preview.map(|preview| json!({
             "target": preview.target,
             "reading": preview.reading,

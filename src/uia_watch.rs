@@ -21,9 +21,10 @@ use windows::Win32::System::Variant::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationValuePattern, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_IsPasswordPropertyId, UIA_NativeWindowHandlePropertyId,
-    UIA_ProcessIdPropertyId, UIA_TextPatternId, UIA_ValuePatternId,
+    IUIAutomationValuePattern, TreeScope_Descendants, UIA_ControlTypePropertyId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId,
+    UIA_IsPasswordPropertyId, UIA_NativeWindowHandlePropertyId, UIA_ProcessIdPropertyId,
+    UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::core::IUnknown;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -38,12 +39,16 @@ pub(crate) enum WatchCommand {
     Shutdown,
 }
 
-/// 入力欄を再読込する間隔。
+/// 貼り付け直後の入力欄を再読込する間隔。
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
+/// 書き直しが始まるのを待つ時間が過ぎた後の再読込間隔。
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(300);
+/// 貼り付けからこの時間までは `POLL_INTERVAL`、以降は `IDLE_POLL_INTERVAL`。
+const FAST_POLL_WINDOW: Duration = Duration::from_secs(3);
 /// 貼り付け直後、入力欄に貼り付けた本文が現れるまで待つ上限。
-const BASELINE_WAIT: Duration = Duration::from_millis(1_500);
+const BASELINE_WAIT: Duration = Duration::from_millis(2_500);
 /// 1 回の貼り付けで監視を続ける上限。編集が無ければ静かに終了する。
-const SESSION_LIFETIME: Duration = Duration::from_secs(8);
+const SESSION_LIFETIME: Duration = Duration::from_secs(20);
 /// 入力欄から読む最大文字数。これを超える欄は監視対象から外す。
 const MAX_FIELD_CHARS: usize = 8_192;
 
@@ -136,7 +141,36 @@ impl UiaClient {
         if element_pid as u32 != pid {
             return FieldRead::Skip(SkipReason::FocusLost);
         }
-        read_element_text(&element)
+        let read = read_element_text(&element);
+        if matches!(read, FieldRead::Skip(SkipReason::Unsupported))
+            && let Some(focused_edit) = self.find_focused_edit(&element)
+        {
+            return read_element_text(&focused_edit);
+        }
+        read
+    }
+
+    /// フォーカス要素がブラウザのウィンドウ枠などのコンテナを返す実装向け。
+    /// 子孫からキーボードフォーカスを持つ Edit を探して読む。
+    fn find_focused_edit(&self, element: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+        unsafe {
+            let type_condition = self
+                .automation
+                .CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &i32_variant(UIA_EditControlTypeId.0),
+                )
+                .ok()?;
+            let focus_condition = self
+                .automation
+                .CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &bool_variant(true))
+                .ok()?;
+            let condition = self
+                .automation
+                .CreateAndCondition(&type_condition, &focus_condition)
+                .ok()?;
+            element.FindFirst(TreeScope_Descendants, &condition).ok()
+        }
     }
 
     #[cfg(test)]
@@ -179,21 +213,63 @@ fn read_element_text(element: &IUIAutomationElement) -> FieldRead {
     if control_type != UIA_EditControlTypeId.0 && control_type != UIA_DocumentControlTypeId.0 {
         return FieldRead::Skip(SkipReason::Unsupported);
     }
-    // 4. ValuePattern を優先し、無ければ TextPattern のドキュメント全体を読む。
-    if let Ok(pattern) =
-        unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-        && let Ok(value) = unsafe { pattern.CurrentValue() }
-    {
-        return checked_text(String::from_utf16_lossy(&value));
-    }
-    if let Ok(pattern) =
-        unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
-        && let Ok(range) = unsafe { pattern.DocumentRange() }
-        && let Ok(text) = unsafe { range.GetText(MAX_FIELD_CHARS as i32 + 1) }
-    {
-        return checked_text(String::from_utf16_lossy(&text));
+    // 4. Edit は ValuePattern、Document は TextPattern を優先する。
+    //    Chrome の Document は ValuePattern にページ URL を返すため、
+    //    Document で ValuePattern を先に読むと本文を取り違える。
+    let is_document = control_type == UIA_DocumentControlTypeId.0;
+    if is_document {
+        if let Some(read) = read_text_pattern(element) {
+            return read;
+        }
+        if let Some(read) = read_value_pattern(element) {
+            return read;
+        }
+    } else {
+        if let Some(read) = read_value_pattern(element) {
+            return read;
+        }
+        if let Some(read) = read_text_pattern(element) {
+            return read;
+        }
     }
     FieldRead::Skip(SkipReason::Unsupported)
+}
+
+fn read_value_pattern(element: &IUIAutomationElement) -> Option<FieldRead> {
+    let pattern =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            .ok()?;
+    let value = unsafe { pattern.CurrentValue() }.ok()?;
+    Some(checked_text(String::from_utf16_lossy(&value)))
+}
+
+fn read_text_pattern(element: &IUIAutomationElement) -> Option<FieldRead> {
+    let pattern =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+            .ok()?;
+    let range = unsafe { pattern.DocumentRange() }.ok()?;
+    let text = unsafe { range.GetText(MAX_FIELD_CHARS as i32 + 1) }.ok()?;
+    Some(checked_text(String::from_utf16_lossy(&text)))
+}
+
+fn i32_variant(value: i32) -> VARIANT {
+    let mut variant: VARIANT = unsafe { std::mem::zeroed() };
+    unsafe {
+        let inner = &mut *variant.Anonymous.Anonymous;
+        inner.vt = VT_I4;
+        inner.Anonymous.lVal = value;
+    }
+    variant
+}
+
+fn bool_variant(value: bool) -> VARIANT {
+    let mut variant: VARIANT = unsafe { std::mem::zeroed() };
+    unsafe {
+        let inner = &mut *variant.Anonymous.Anonymous;
+        inner.vt = VT_BOOL;
+        inner.Anonymous.boolVal = VARIANT_BOOL::from(value);
+    }
+    variant
 }
 
 fn checked_text(text: String) -> FieldRead {
@@ -295,8 +371,10 @@ fn log_outcome(outcome: ObserveOutcome) {
 struct WatchSession {
     target: usize,
     session: CorrectionSession,
+    started: Instant,
     baseline_deadline: Instant,
     deadline: Instant,
+    last_skip: Option<SkipReason>,
 }
 
 impl WatchSession {
@@ -304,8 +382,19 @@ impl WatchSession {
         Self {
             target,
             session: CorrectionSession::new(pasted),
+            started: now,
             baseline_deadline: now + BASELINE_WAIT,
             deadline: now + SESSION_LIFETIME,
+            last_skip: None,
+        }
+    }
+
+    /// 貼り付け直後は素早く、時間が経つほど間隔を広げて UIA 呼び出しを抑える。
+    fn poll_interval(&self, now: Instant) -> Duration {
+        if now.saturating_duration_since(self.started) < FAST_POLL_WINDOW {
+            POLL_INTERVAL
+        } else {
+            IDLE_POLL_INTERVAL
         }
     }
 }
@@ -399,23 +488,36 @@ pub(crate) fn run_monitor(shared: Arc<Shared>, rx: Receiver<WatchCommand>) {
             continue;
         };
         match current_client.read_focused_text(current.target) {
-            FieldRead::Text(text) => match current.session.feed(text, now) {
-                SessionStep::Waiting | SessionStep::Pending => {}
-                SessionStep::Finished(candidate) => {
-                    if let Some(pair) = candidate {
-                        handle_candidate(&shared, &pair);
+            FieldRead::Text(text) => {
+                current.last_skip = None;
+                match current.session.feed(text, now) {
+                    SessionStep::Waiting | SessionStep::Pending => {}
+                    SessionStep::Finished(candidate) => {
+                        if let Some(pair) = candidate {
+                            handle_candidate(&shared, &pair);
+                        }
+                        current.session.clear();
+                        session = None;
+                        next_poll = None;
+                        continue;
                     }
+                }
+            }
+            FieldRead::Skip(reason) => {
+                if matches!(reason, SkipReason::Password | SkipReason::TooLong) {
+                    debug!("自動辞書: 入力欄を監視できません ({reason:?})");
                     current.session.clear();
                     session = None;
                     next_poll = None;
-                    continue;
+                } else {
+                    // 前面ウィンドウの一時的な切り替えや UIA の一過性の
+                    // 失敗で監視を打ち切らず、期限まで再試行する。
+                    if current.last_skip != Some(reason) {
+                        debug!("自動辞書: 入力欄を監視できません ({reason:?})");
+                        current.last_skip = Some(reason);
+                    }
+                    next_poll = Some(now + current.poll_interval(now));
                 }
-            },
-            FieldRead::Skip(reason) => {
-                debug!("自動辞書: 入力欄を監視できません ({reason:?})");
-                current.session.clear();
-                session = None;
-                next_poll = None;
                 continue;
             }
         }
@@ -427,7 +529,7 @@ pub(crate) fn run_monitor(shared: Arc<Shared>, rx: Receiver<WatchCommand>) {
             next_poll = None;
             continue;
         }
-        next_poll = Some(now + POLL_INTERVAL);
+        next_poll = Some(now + current.poll_interval(now));
     }
 }
 
@@ -560,6 +662,21 @@ mod tests {
                 let _ = thread.join();
             }
         }
+    }
+
+    #[test]
+    fn poll_interval_backs_off_after_fast_window() {
+        let now = Instant::now();
+        let session = WatchSession::new(1, "今日は雨です".to_string(), now);
+        assert_eq!(session.poll_interval(now), POLL_INTERVAL);
+        assert_eq!(
+            session.poll_interval(now + FAST_POLL_WINDOW - Duration::from_millis(1)),
+            POLL_INTERVAL
+        );
+        assert_eq!(
+            session.poll_interval(now + FAST_POLL_WINDOW),
+            IDLE_POLL_INTERVAL
+        );
     }
 
     #[test]

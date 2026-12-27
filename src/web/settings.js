@@ -329,19 +329,21 @@ function renderWords() {
     </div>`).join("");
 }
 
-// 自動登録された置換辞書を描画する。
+// 自動登録された置換辞書を描画する。1 回検知した保留項目は薄色で並べる。
 function renderAutoWords() {
   if (!state) return;
-  const entries = state.autoEntries || [];
-  const signature = JSON.stringify(entries);
+  const entries = (state.autoEntries || []).map(entry => ({ ...entry, pending: false }));
+  const pending = (state.autoPending || []).map(entry => ({ ...entry, pending: true }));
+  const rows = entries.concat(pending);
+  const signature = JSON.stringify(rows);
   if (signature === lastAutoEntries) return;
   lastAutoEntries = signature;
-  if (!entries.length) {
+  if (!rows.length) {
     $("#autoList").innerHTML = `<div class="empty">まだ自動登録された項目はありません。<br>貼り付け直後に誤変換を書き直すと、同じ修正を 2 回検知した時点で登録されます。</div>`;
     return;
   }
-  $("#autoList").innerHTML = entries.map(entry => `
-    <div class="word-row">
+  $("#autoList").innerHTML = rows.map(entry => `
+    <div class="word-row${entry.pending ? " pending" : ""}"${entry.pending ? ' title="学習待ち（同じ修正をもう 1 回検知すると登録）"' : ""}>
       <span class="word-target">${esc(entry.from)}</span>
       <span class="word-reading">→ ${esc(entry.to)}</span>
       <button class="word-del" data-auto-from="${esc(entry.from)}" data-auto-to="${esc(entry.to)}" aria-label="削除">${icon("close")}</button>

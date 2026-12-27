@@ -6,11 +6,13 @@
 //! 漢字のまま照合する。
 
 use std::collections::HashMap;
+#[cfg(windows)]
+use std::sync::mpsc;
 use std::sync::{LazyLock, Mutex};
+#[cfg(windows)]
+use std::thread;
 use std::time::Instant;
 
-#[cfg(windows)]
-use std::cell::RefCell;
 #[cfg(windows)]
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CLSIDFromProgID, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -309,40 +311,68 @@ impl Drop for ComGuard {
     }
 }
 
-// 既に別の apartment で初期化済み (RPC_E_CHANGED_MODE) なら `CoInitializeEx` は
-// エラーを返すが、そのスレッドでは既に COM が使えるため続行する。
-
-/// IFELanguage はスレッド単位で開いたまま再利用する。
+/// IFELanguage は STA のスレッドでしか `CoCreateInstance` できない。
 ///
-/// 以前は読み取得ごとに `CoCreateInstance` / `Open` / `Close` を繰り返して
-/// おり、漢字語が複数ある長文で 1 回あたり数百 ms の待ちが蓄積していた。
+/// UI Automation 用に MTA で初期化した監視スレッドからも読みを引けるよう、
+/// 専用の STA スレッドを 1 本立ち上げて `ImeClient` を使い回す。
+/// 以前は呼び出しスレッドごとに開いていたため、MTA スレッドでは常に
+/// 取得に失敗し、その `None` がキャッシュへ残っていた。
 #[cfg(windows)]
-enum ClientState {
-    Uninitialized,
-    Ready(ImeClient),
-    Unavailable,
+struct LookupWorker {
+    tx: mpsc::Sender<LookupRequest>,
 }
 
 #[cfg(windows)]
-thread_local! {
-    static CLIENT: RefCell<ClientState> = const { RefCell::new(ClientState::Uninitialized) };
+struct LookupRequest {
+    text: String,
+    reply: mpsc::SyncSender<Option<String>>,
+}
+
+#[cfg(windows)]
+static WORKER: LazyLock<Option<LookupWorker>> = LazyLock::new(spawn_lookup_worker);
+
+#[cfg(windows)]
+fn spawn_lookup_worker() -> Option<LookupWorker> {
+    let (tx, rx) = mpsc::channel::<LookupRequest>();
+    thread::Builder::new()
+        .name("BAREVOICEJP-ime".to_string())
+        .spawn(move || {
+            enum State {
+                Uninitialized,
+                Ready(ImeClient),
+                Unavailable,
+            }
+            let mut state = State::Uninitialized;
+            for request in rx {
+                if matches!(state, State::Uninitialized) {
+                    state = match ImeClient::new() {
+                        Some(client) => State::Ready(client),
+                        None => State::Unavailable,
+                    };
+                }
+                let result = match &state {
+                    State::Ready(client) => client.phonetic(&request.text),
+                    State::Unavailable | State::Uninitialized => None,
+                };
+                let _ = request.reply.send(result);
+            }
+        })
+        .ok()?;
+    Some(LookupWorker { tx })
 }
 
 #[cfg(windows)]
 fn lookup_real(text: &str) -> Option<String> {
-    CLIENT.with(|cell| {
-        let mut state = cell.borrow_mut();
-        if matches!(*state, ClientState::Uninitialized) {
-            *state = match ImeClient::new() {
-                Some(client) => ClientState::Ready(client),
-                None => ClientState::Unavailable,
-            };
-        }
-        match &*state {
-            ClientState::Ready(client) => client.phonetic(text),
-            ClientState::Unavailable | ClientState::Uninitialized => None,
-        }
-    })
+    let worker = WORKER.as_ref()?;
+    let (reply, response) = mpsc::sync_channel(1);
+    worker
+        .tx
+        .send(LookupRequest {
+            text: text.to_string(),
+            reply,
+        })
+        .ok()?;
+    response.recv().ok().flatten()
 }
 
 #[cfg(all(test, windows))]
@@ -361,6 +391,22 @@ mod tests {
         assert!(!second.is_empty(), "{second:?}");
         assert!(!second.chars().any(is_kanji), "{second:?}");
         eprintln!("漢字 => {reading} / 会議 => {second}");
+    }
+
+    #[test]
+    #[ignore = "日本語 IME (IFELanguage) が必要"]
+    fn reads_kanji_from_mta_thread() {
+        let (first, second) = std::thread::spawn(|| {
+            unsafe {
+                let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
+            enable_real_ime_for_test();
+            (reading("構成"), reading("校正"))
+        })
+        .join()
+        .expect("IME スレッド");
+        assert!(first.is_some(), "MTA スレッドで読みを取得できない");
+        assert_eq!(first, second);
     }
 
     #[test]

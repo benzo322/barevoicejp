@@ -262,6 +262,8 @@
   .word-row:first-child{border-top:0}
   .word-target{font-size:12.5px;font-weight:600;min-width:110px}
   .word-reading{flex:1;font-size:11.5px;color:var(--muted)}
+  .word-row.pending .word-target{color:var(--soft);font-weight:550}
+  .word-row.pending .word-reading{color:var(--soft)}
   .word-del{width:24px;height:24px;border-radius:6px;display:grid;place-items:center;
     flex:none;color:#d0d5dd;transition:.14s}
   .word-row:hover .word-del{color:var(--soft)}
@@ -585,7 +587,7 @@
           <div class="card-head">
             <div>
               <h2>自動辞書</h2>
-              <p class="sub">貼り付け直後に書き直した誤変換を 2 回検知すると自動で登録します。IME の読みが一致する修正だけを拾い、手動辞書を優先します。</p>
+              <p class="sub">貼り付け直後に書き直した誤変換を 2 回検知すると自動で登録します。1 回検知した項目は薄色で表示します。IME の読みが一致する修正だけを拾い、手動辞書を優先します。</p>
             </div>
             <button class="switch" id="autoDictToggle" role="switch" aria-label="自動辞書"></button>
           </div>

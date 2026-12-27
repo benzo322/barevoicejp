@@ -282,6 +282,11 @@ impl Shared {
         lock(&self.auto_dict).entries()
     }
 
+    /// 設定画面へ渡す自動辞書の保留エントリ (あと 1 回で登録)。
+    pub(crate) fn auto_pending(&self) -> Vec<auto_dict::AutoPair> {
+        lock(&self.auto_dict).pending_pairs()
+    }
+
     /// 手動辞書・単語辞書のキー。自動辞書の学習可否に使う。
     fn manual_dictionary_keys(&self) -> HashSet<String> {
         let config = lock(&self.config);
